@@ -1,0 +1,179 @@
+[CmdletBinding()]
+param(
+    [ValidateSet('Launch','Stream','Performance')][string]$Mode = 'Stream',
+    [ValidatePattern('^[\w.-]+$')][string]$AvdName = 'Television_1080p',
+    [ValidatePattern('^emulator-\d+$')][string]$Serial,
+    [string]$ProjectRoot,
+    [string]$SdkRoot,
+    [string]$Profile = 'Cinema1080p24',
+    [ValidateRange(15,900)][int]$BootTimeoutSeconds = 180,
+    [ValidateRange(10,600)][int]$StreamTimeoutSeconds = 90,
+    [ValidateRange(5,600)][int]$DurationSeconds = 30,
+    [ValidateRange(30,3600)][int]$BuildTimeoutSeconds = 900,
+    [ValidateRange(0,16)][int]$PatternScreenIndex = 0,
+    [switch]$SkipPattern,
+    [switch]$ReadSenderClipboard,
+    [string]$SenderDiagnosticsFile,
+    [switch]$SkipBuild,
+    [switch]$RefreshDependencies,
+    [switch]$LegacyCoroutineToolset,
+    [ValidateSet('Auto','Direct','AdbForward')][string]$Network = 'Auto',
+    [ValidateSet('DPAD_UP','DPAD_DOWN','DPAD_LEFT','DPAD_RIGHT','DPAD_CENTER','ENTER','BACK','MENU','MEDIA_PLAY_PAUSE')]
+    [string[]]$RemoteKeys
+)
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/local_test.ps1"
+if (!$ProjectRoot) { $ProjectRoot = $LocalProjectRoot }
+$directory = New-TestArtifactDirectory
+$CommandJournal = Join-Path $directory 'commands.jsonl'
+Write-Host "Artifacts are saved in $directory"
+$result = [ordered]@{ startedUtc = [DateTime]::UtcNow.ToString('o'); mode = $Mode; profileRequested = $Profile
+    sourceRoot = $ProjectRoot; buildMode = 'release'; reusedBuildArtifacts = [bool]$SkipBuild
+    legacyCoroutineToolset = [bool]$LegacyCoroutineToolset; status = 'failed'; receiver = $null; sender = $null
+    network = $null; streamEvidence = $null; performance = $null; issues = @() }
+$device = $null
+$sender = $null
+$pattern = $null
+$forwardPort = $null
+$logStart = $null
+$receiverPid = $null
+$failure = $null
+try {
+    $project = Get-TestProject $ProjectRoot
+    $result.sourceRoot = $project.Root
+    if ($Mode -ne 'Launch' -and $project.Profiles -notcontains $Profile) {
+        throw "Profile $Profile is unavailable in $($project.Root). Available profiles: $($project.Profiles -join ', ')."
+    }
+    $result.sourceDefaultProfile = $project.DefaultProfile
+    $sdk = Get-AndroidSdk $project.Root $SdkRoot
+    Assert-InteractiveDesktop
+    $emulatorOptions = @{ AvdName = $AvdName; BootTimeoutSeconds = $BootTimeoutSeconds
+        SdkRoot = $sdk.Root; ProjectRoot = $project.Root }
+    if ($Serial) { $emulatorOptions.Serial = $Serial }
+    $device = & "$PSScriptRoot/start_emulator.ps1" @emulatorOptions
+    $result.device = $device
+    $build = $null
+    if (!$SkipBuild) {
+        $buildOptions = @{ ProjectRoot = $project.Root; AndroidTarget = $device.BuildTarget
+            BuildTimeoutSeconds = $BuildTimeoutSeconds; RefreshDependencies = $RefreshDependencies
+            LegacyCoroutineToolset = $LegacyCoroutineToolset; OutputDirectory = $directory }
+        $build = & "$PSScriptRoot/build_apps.ps1" @buildOptions
+    }
+    $serial = $device.Serial
+    $logStart = Get-AndroidLogStart $sdk.Adb $serial
+    $receiverOptions = @{ ProjectRoot = $project.Root; Serial = $serial; AvdName = $AvdName
+        SdkRoot = $sdk.Root; ApkPath = $build.ReceiverApk }
+    if ($RemoteKeys) { $receiverOptions.RemoteKeys = $RemoteKeys }
+    $result.receiver = & "$PSScriptRoot/install_receiver.ps1" @receiverOptions
+    $receiverPid = Get-ReceiverPid $sdk.Adb $serial $project.ApplicationId
+    $senderOptions = @{ ProjectRoot = $project.Root; ExecutablePath = $build.SenderExe
+        SettingsDirectory = (Join-Path $directory 'sender-settings') }
+    $sender = & "$PSScriptRoot/start_sender.ps1" @senderOptions
+    $result.sender = [ordered]@{ pid = $sender.ProcessId; executable = $sender.Executable; reused = $sender.Reused }
+    if ($Mode -eq 'Launch') {
+        $result.status = 'apps_launched'
+    } else {
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        do {
+            $sockets = Invoke-TestAdb $sdk.Adb $serial @('shell','ss','-ltn') -AllowFailure -TimeoutSeconds 5
+            $listening = $sockets.StdOut -match "(?m)^LISTEN\s+\d+\s+\d+\s+\S+:$($project.Port)\s+"
+            if (!$listening) { Start-Sleep -Milliseconds 500 }
+        } until ($listening -or [DateTime]::UtcNow -ge $deadline)
+        if (!$listening) { throw "No guest TCP listener was observed on receiver port $($project.Port)." }
+        $interfaces = (Invoke-TestAdb $sdk.Adb $serial @('shell','ip','-o','-4','addr','show','scope','global')).StdOut
+        $addresses = @([regex]::Matches($interfaces, '\binet (\d+\.\d+\.\d+\.\d+)/') | ForEach-Object { $_.Groups[1].Value })
+        $directAddress = $null
+        $directProbes = [ordered]@{}
+        if ($Network -ne 'AdbForward') {
+            foreach ($address in $addresses) {
+                $directProbes[$address] = Test-LocalTcp $address $project.Port
+                if ($directProbes[$address]) { $directAddress = $address; break }
+            }
+        }
+        $result.network = [ordered]@{ receiverTcpPort = $project.Port; guestListening = $listening
+            guestAddresses = $addresses; directTcpProbes = $directProbes; transport = 'unavailable'
+            senderAddress = 'unavailable'; senderPort = 'unavailable' }
+        if ($directAddress) {
+            $result.network.transport = 'direct'
+            $result.network.senderAddress = $directAddress
+            $result.network.senderPort = $project.Port
+        } elseif ($Network -eq 'Direct') {
+            throw 'Direct Windows-to-guest TCP connectivity failed.'
+        } else {
+            $mapping = Invoke-TestAdb $sdk.Adb $serial @('forward','--no-rebind','tcp:0',"tcp:$($project.Port)")
+            if ($mapping.StdOut.Trim() -notmatch '^\d+$') { throw "ADB did not report an allocated host port: $($mapping.StdOut)" }
+            $forwardPort = [int]$mapping.StdOut.Trim()
+            $result.network.transport = 'adb_forward'
+            $result.network.senderAddress = [Net.IPAddress]::Loopback.ToString()
+            $result.network.senderPort = $forwardPort
+            $result.network.hostListenerReachable = Test-LocalTcp $result.network.senderAddress $forwardPort
+            if (!$result.network.hostListenerReachable) { throw "The ADB forwarded TCP port $forwardPort was not reachable from Windows." }
+        }
+        if ($Mode -eq 'Performance' -and !$SkipPattern) {
+            $powershell = Resolve-TestTool powershell.exe
+            $patternArgs = @('-NoProfile','-STA','-File',"$PSScriptRoot/show_test_pattern.ps1",'-ScreenIndex',
+                "$PatternScreenIndex",'-MaximumSeconds',($StreamTimeoutSeconds + $DurationSeconds + 25))
+            $patternInfo = New-Object Diagnostics.ProcessStartInfo
+            $patternInfo.FileName = $powershell
+            $patternInfo.Arguments = ($patternArgs | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+            $patternInfo.UseShellExecute = $false
+            $patternInfo.CreateNoWindow = $true
+            $pattern = [Diagnostics.Process]::Start($patternInfo)
+        }
+        $streamStart = Get-AndroidLogStart $sdk.Adb $serial
+        Write-Host "In Windows Sender, select the display and profile $Profile. Enter $($result.network.senderAddress) as TV IP and $($result.network.senderPort) as the control port. Select Start."
+        $deadline = [DateTime]::UtcNow.AddSeconds($StreamTimeoutSeconds)
+        do {
+            $log = Get-ReceiverLog $sdk.Adb $serial $streamStart $receiverPid
+            $evidence = @($log.StdOut -split '\r?\n' | Where-Object { $_ -match 'PC_TV_MIRROR\s*:\s+First output buffer released to Surface' })
+            if (!$evidence.Count) { Start-Sleep -Seconds 2 }
+        } until ($evidence.Count -or [DateTime]::UtcNow -ge $deadline)
+        if (!$evidence.Count) { throw "No first video Surface release was observed within ${StreamTimeoutSeconds}s." }
+        $result.streamEvidence = $evidence[0]
+        $result.status = 'video_released_to_surface'
+        if ($Mode -eq 'Performance') {
+            if ($pattern -and $pattern.HasExited) { $result.issues += 'The standalone moving pattern exited before measurement.' }
+            $measureOptions = @{ Adb = $sdk.Adb; Serial = $serial; ReceiverPid = $receiverPid; Sender = $sender.Process
+                Profile = $Profile; OutputDirectory = $directory; DurationSeconds = $DurationSeconds
+                ReadSenderClipboard = $ReadSenderClipboard; SenderDiagnosticsFile = $SenderDiagnosticsFile; StreamLogStart = $streamStart }
+            $result.performance = & "$PSScriptRoot/run_performance_test.ps1" @measureOptions
+            $result.status = if ($result.performance.senderSnapshot) { 'performance_snapshot_collected' } else { 'performance_video_counters_unavailable' }
+        }
+    }
+} catch {
+    $failure = $_
+    $result.status = 'failed'
+    $result.issues += $_.Exception.Message
+} finally {
+    if ($device) {
+        try {
+            $logOptions = @{ Serial = $device.Serial; ProjectRoot = $ProjectRoot; SdkRoot = $sdk.Root
+                OutputDirectory = $directory }
+            if ($logStart) { $logOptions.Since = $logStart }
+            if ($receiverPid) { $logOptions.ReceiverPid = $receiverPid }
+            $collected = & "$PSScriptRoot/collect_logs.ps1" @logOptions
+            $result.issues += $collected.Issues
+        } catch { $result.issues += $_.Exception.Message }
+    }
+    if ($pattern -and !$pattern.HasExited) {
+        try { $pattern.Kill() } catch { $result.issues += $_.Exception.Message }
+    }
+    if ($sender -and !$sender.Reused -and ($Mode -ne 'Launch' -or $failure) -and !$sender.Process.HasExited) {
+        try {
+            if (!$sender.Process.CloseMainWindow() -or !$sender.Process.WaitForExit(5000)) {
+                $result.issues += "Close the Sender window manually (PID $($sender.ProcessId))."
+            }
+        } catch { $result.issues += $_.Exception.Message }
+    }
+    if ($forwardPort) {
+        try { $null = Invoke-TestAdb $sdk.Adb $device.Serial @('forward','--remove',"tcp:$forwardPort") }
+        catch { $result.issues += $_.Exception.Message }
+    }
+    $result.endedUtc = [DateTime]::UtcNow.ToString('o')
+    Write-TestJson $result (Join-Path $directory 'result.json')
+    @("Mode $Mode", "Result $($result.status)", "Requested profile $Profile",
+        "Video Surface release $($result.streamEvidence)", "Source $ProjectRoot") + $result.issues |
+        Set-Content -LiteralPath (Join-Path $directory 'summary.txt') -Encoding UTF8
+}
+if ($failure) { throw $failure }
+[pscustomobject]$result
