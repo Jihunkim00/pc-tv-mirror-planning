@@ -7,3 +7,4 @@ key.properties
 .idea/
 **/build/
 *.log
+/tools/performance/artifacts/
