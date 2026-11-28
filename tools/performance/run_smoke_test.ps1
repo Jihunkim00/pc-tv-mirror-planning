@@ -9,6 +9,9 @@ param(
     [ValidateRange(15,900)][int]$BootTimeoutSeconds = 180,
     [ValidateRange(10,600)][int]$StreamTimeoutSeconds = 90,
     [ValidateRange(5,600)][int]$DurationSeconds = 30,
+    [ValidateRange(0,300)][int]$WarmupSeconds = 0,
+    [switch]$BoundaryDiagnostics,
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$SourceCommit,
     [ValidateRange(30,3600)][int]$BuildTimeoutSeconds = 900,
     [ValidateRange(0,16)][int]$PatternScreenIndex = 0,
     [switch]$SkipPattern,
@@ -28,6 +31,7 @@ $directory = New-TestArtifactDirectory
 $CommandJournal = Join-Path $directory 'commands.jsonl'
 Write-Host "Artifacts are saved in $directory"
 $result = [ordered]@{ startedUtc = [DateTime]::UtcNow.ToString('o'); mode = $Mode; profileRequested = $Profile
+    sourceCommit = if ($SourceCommit) { $SourceCommit } else { 'unavailable' }
     sourceRoot = $ProjectRoot; buildMode = 'release'; reusedBuildArtifacts = [bool]$SkipBuild
     legacyCoroutineToolset = [bool]$LegacyCoroutineToolset; status = 'failed'; receiver = $null; sender = $null
     network = $null; streamEvidence = $null; performance = $null; issues = @() }
@@ -40,6 +44,13 @@ $receiverPid = $null
 $failure = $null
 try {
     $project = Get-TestProject $ProjectRoot
+    if ($BoundaryDiagnostics -and (!$ReadSenderClipboard -and !$SenderDiagnosticsFile -or $DurationSeconds -lt 10)) {
+        throw 'Boundary diagnostics require a diagnostics source and at least 10 seconds of measurement.'
+    }
+    if ($SourceCommit -and (Test-Path -LiteralPath (Join-Path $project.Root '.git'))) {
+        $head = Invoke-TestTool -File (Resolve-TestTool git) -Arguments @('rev-parse','HEAD') -WorkingDirectory $project.Root
+        if ($head.StdOut -ne $SourceCommit) { throw "Project HEAD $($head.StdOut) differs from SourceCommit $SourceCommit." }
+    }
     $result.sourceRoot = $project.Root
     if ($Mode -ne 'Launch' -and $project.Profiles -notcontains $Profile) {
         throw "Profile $Profile is unavailable in $($project.Root). Available profiles: $($project.Profiles -join ', ')."
@@ -112,7 +123,7 @@ try {
         if ($Mode -eq 'Performance' -and !$SkipPattern) {
             $powershell = Resolve-TestTool powershell.exe
             $patternArgs = @('-NoProfile','-STA','-File',"$PSScriptRoot/show_test_pattern.ps1",'-ScreenIndex',
-                "$PatternScreenIndex",'-MaximumSeconds',($StreamTimeoutSeconds + $DurationSeconds + 25))
+                "$PatternScreenIndex",'-MaximumSeconds',($StreamTimeoutSeconds + $WarmupSeconds + $DurationSeconds + 25))
             $patternInfo = New-Object Diagnostics.ProcessStartInfo
             $patternInfo.FileName = $powershell
             $patternInfo.Arguments = ($patternArgs | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
@@ -135,6 +146,7 @@ try {
             if ($pattern -and $pattern.HasExited) { $result.issues += 'The standalone moving pattern exited before measurement.' }
             $measureOptions = @{ Adb = $sdk.Adb; Serial = $serial; ReceiverPid = $receiverPid; Sender = $sender.Process
                 Profile = $Profile; OutputDirectory = $directory; DurationSeconds = $DurationSeconds
+                WarmupSeconds = $WarmupSeconds; BoundaryDiagnostics = $BoundaryDiagnostics; SourceCommit = $SourceCommit
                 ReadSenderClipboard = $ReadSenderClipboard; SenderDiagnosticsFile = $SenderDiagnosticsFile; StreamLogStart = $streamStart }
             $result.performance = & "$PSScriptRoot/run_performance_test.ps1" @measureOptions
             $result.status = if ($result.performance.senderSnapshot) { 'performance_snapshot_collected' } else { 'performance_video_counters_unavailable' }

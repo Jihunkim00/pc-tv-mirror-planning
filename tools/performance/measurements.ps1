@@ -1,5 +1,5 @@
 function Convert-SenderDiagnostics {
-    param([string]$Text, [DateTimeOffset]$Start, [DateTimeOffset]$End, [string]$Profile)
+    param([string]$Text, [DateTimeOffset]$Start, [DateTimeOffset]$End, [string]$Profile, [ref]$SessionIdentity)
     if ($Text -notmatch '(?m)^=== SESSION ===\r?$') { return }
     $fields = @{}
     foreach ($line in ($Text -split '\r?\n')) {
@@ -10,39 +10,88 @@ function Convert-SenderDiagnostics {
     if ($fields.state -ne 'streaming' -or $fields.profileRequestedApplied -notmatch '^(\w+)\s*->\s*(\w+)$' -or
         $Matches[1] -ine $Profile) { return }
     $applied = $Matches[2]
+    if ($SessionIdentity) { $SessionIdentity.Value = $fields.sessionId }
     $encode = $fields['input/outputFps'] -split '\s*/\s*'
     $receive = $fields['received/decoderInput/decoderOutputFps'] -split '\s*/\s*'
     $captureIntervals = $fields['captureIntervalFromSourceP50/P95/maxMs'] -split '\s*/\s*'
     $captureP95 = if ($captureIntervals.Count -eq 3) { $captureIntervals[1] }
+    $captureP50 = if ($captureIntervals.Count -eq 3) { $captureIntervals[0] }
+    $captureMax = if ($captureIntervals.Count -eq 3) { $captureIntervals[2] }
+    $rawWgc = $fields['Raw WGC p50/p95'] -split '\s*/\s*'
+    $released = $fields['decoderOutputReleased total/immediate/scheduled'] -split '\s*/\s*'
+    $worker = $fields['Worker accepted/processed/replaced/dropped'] -split '\s*/\s*'
+    $backpressure = $fields['backpressure/notAccepting'] -split '\s*/\s*'
+    $keyframe = $fields['keyframes/sinceLast/lastPtsUs/lastBytes'] -split '\s*/\s*'
     $map = [ordered]@{
         captureCallbackFps = $fields.captureFpsRecent
         encodeOutputFps = if ($encode.Count -eq 2) { $encode[1] } else { $null }
         sendVideoFps = $fields.sentVideoFps
         receiveAccessUnitFps = if ($receive.Count -eq 3) { $receive[0] } else { $null }
+        decodeInputFps = if ($receive.Count -eq 3) { $receive[1] } else { $null }
         decodeOutputFps = if ($receive.Count -eq 3) { $receive[2] } else { $null }
         renderCallbackFps = $fields.codecRenderedFpsRecent
         renderCallbackCount = $fields.onFrameRenderedCallbackCount
         captureIntervalP95Ms = $captureP95
+        captureIntervalP50Ms = $captureP50
+        captureIntervalMaxMs = $captureMax
+        rawWgcIntervalP50Ms = if ($rawWgc.Count -eq 2) { $rawWgc[0] } else { $null }
+        rawWgcIntervalP95Ms = if ($rawWgc.Count -eq 2) { $rawWgc[1] } else { $null }
         sendIntervalP95Ms = $fields.sendIntervalP95Ms
         receiverPtsIntervalP50Ms = $fields.receiverPtsIntervalP50Ms
+        targetFrameIntervalMs = $fields.targetFrameIntervalMs
+        senderGeneratedPtsUs = $fields.senderGeneratedPtsUs
+        lastKeyframePtsUs = if ($keyframe.Count -eq 4) { $keyframe[2] } else { $null }
+    }
+    $counters = [ordered]@{
         senderDroppedFramesTotal = $fields.droppedFrames
+        cadenceSkipped = $fields.cadenceSkippedFrames
+        captureReplaced = $fields.replacedFrames
+        workerReplaced = if ($worker.Count -eq 4) { $worker[2] } else { $null }
+        workerDropped = if ($worker.Count -eq 4) { $worker[3] } else { $null }
+        encoderBackpressure = if ($backpressure.Count -eq 2) { $backpressure[0] } else { $null }
+        encoderNotAccepting = if ($backpressure.Count -eq 2) { $backpressure[1] } else { $null }
+        surfaceReleased = if ($released.Count -eq 3) { $released[0] } else { $null }
+        surfaceReleasedImmediate = if ($released.Count -eq 3) { $released[1] } else { $null }
+        surfaceReleasedScheduled = if ($released.Count -eq 3) { $released[2] } else { $null }
+        renderCallbacks = $fields.onFrameRenderedCallbackCount
+        receiverPtsRegressions = $fields.receiverPtsRegressionCount
     }
     foreach ($key in @($map.Keys)) {
         $value = 0.0
         if ([double]::TryParse($map[$key], [Globalization.NumberStyles]::AllowDecimalPoint,
             [Globalization.CultureInfo]::InvariantCulture, [ref]$value) -and
-            ($value -gt 0 -or $key -eq 'senderDroppedFramesTotal')) { $map[$key] = $value }
+            $value -gt 0) { $map[$key] = $value }
         else { $map[$key] = 'unavailable' }
     }
+    foreach ($key in @($counters.Keys)) {
+        $value = 0L
+        if ([long]::TryParse($counters[$key], [ref]$value) -and $value -ge 0) { $counters[$key] = $value }
+        else { $counters[$key] = 'unavailable' }
+    }
+    $map.senderDroppedFramesTotal = $counters.senderDroppedFramesTotal
     [pscustomobject]@{
         timestampUtc = $when.UtcDateTime.ToString('o')
         appliedProfile = $applied
         metrics = $map
+        counters = $counters
+        sourceDisplay = $fields.selectedDisplay
+        sourceDeviceName = $fields.deviceName
+        receiverRenderMode = $fields.receiverRenderMode
         encoder = if ($fields.encoder) { $fields.encoder } else { 'unavailable' }
         hardwareEncoderActive = if ($fields.hardwareActive -in 'true','false') { $fields.hardwareActive -eq 'true' } else { 'unavailable' }
         errors = @($fields.lastEncodeError,$fields.lastSendError,$fields.lastSocketError,$fields.errorCode |
             Where-Object { $_ -and $_ -ne 'unavailable' } | Select-Object -Unique)
     }
+}
+
+function Compare-SessionCounters($First, $Last) {
+    $delta = [ordered]@{}
+    foreach ($key in $Last.counters.Keys) {
+        $a = $First.counters[$key]
+        $b = $Last.counters[$key]
+        $delta[$key] = if ($a -is [long] -and $b -is [long] -and $b -ge $a) { $b - $a } else { 'unavailable' }
+    }
+    $delta
 }
 
 function Get-SenderUsage($Process) {

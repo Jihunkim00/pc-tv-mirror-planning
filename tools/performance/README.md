@@ -20,7 +20,19 @@ The script builds both apps in release mode. Android release signing uses the re
 
 The harness observes the first video output buffer released to the Android Surface before starting the measurement window. Receiver decode output, buffer release, and MediaCodec frame-rendered callbacks describe different pipeline stages. The existing Sender export supplies rolling capture callback, encode output, send, receive, decode output, and render callback rates when exposed. It also supplies frame intervals, Sender drop counters, encoder name, and recent errors. Logcat records receiver codec and errors when available. Physical display presentation FPS is unavailable. Use a physical TV to test real LAN, decoder hardware, display presentation, and display mode behavior.
 
-The requested profile defaults to `Cinema1080p24`. The harness checks that the selected source exposes it and records the applied profile from the diagnostic snapshot. Use `-Profile` for other profiles supported by the source. `pr14-site-i18n` at `e8f8235` lacks Cinema and the export. `pr13-windows-speaker-mute` at `46f9393` contains both. Use `-ProjectRoot` to point at a separate checkout or source tree of that commit with local signing configured, or use `-Mode Launch` on the current source to exercise launch-only automation.
+The requested profile defaults to `Cinema1080p24`. The harness checks that the selected source exposes it and records the applied profile from the diagnostic snapshot. Use `-Profile` for other profiles supported by the source. `pr14-site-i18n` at `e8f8235` lacks Cinema and the export. `pr13-windows-speaker-mute` at `46f9393` contains both. The integration branch contains the PR13 application sources, so the default project root can build and test Cinema directly. Use `-ProjectRoot` to validate a different checkout.
+
+### Repeated baselines
+
+Use the same release artifacts, surface, display, and pattern for each trial. The following example assumes the release binaries for the specified revision have already been built in the separate source directory.
+
+```powershell
+.\tools\performance\run_smoke_test.ps1 -Mode Performance -SkipBuild -Profile Cinema1080p24 -WarmupSeconds 15 -DurationSeconds 60 -ReadSenderClipboard -BoundaryDiagnostics -SourceCommit (git rev-parse HEAD)
+```
+
+`-WarmupSeconds` starts after the first Surface release. `-BoundaryDiagnostics` prompts for a diagnostic copy at both measurement boundaries. The end prompt arrives three seconds before the measurement ends. Counter deltas require two samples from the same session and applied profile. The report records their actual separation independently of the full measurement duration. The app's FPS and interval values are rolling snapshots. Receiver counters in the Sender are forwarded periodically, so the receiver sample can lag the Sender snapshot by a reporting interval. Warnings are filtered to the observed Android wall-clock window.
+
+`-SourceCommit` records the full commit SHA in the result and performance files. A Git checkout is checked against its HEAD. When using an archive with `-SkipBuild`, record the archive revision and keep the hashes of the exact APK, Sender executable, and Flutter AOT bundle used across the trials.
 
 ### Network path
 

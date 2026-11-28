@@ -16,6 +16,9 @@ received/decoderInput/decoderOutputFps: 23.7 / 23.6 / 23.5
 codecRenderedFpsRecent: 0
 receiverPresentedFpsRecent: 23.2
 droppedFrames: 0
+cadenceSkippedFrames: 0
+replacedFrames: 9
+decoderOutputReleased total/immediate/scheduled: 4 / 4 / 0
 encoder: Example Encoder
 sessionId: ignored
 '@
@@ -38,4 +41,11 @@ if ((Convert-SenderDiagnostics $fixture $start $start.AddSeconds(10) 'Cinema1080
     throw 'An out-of-window, wrong-profile, or failed snapshot must be rejected.'
 }
 if (($sample | ConvertTo-Json) -match 'sessionId') { throw 'Session identifiers must stay out of results.' }
+$session = $null
+$first = Convert-SenderDiagnostics $fixture $start $end 'Cinema1080p24' ([ref]$session)
+$second = Convert-SenderDiagnostics ($fixture.Replace('droppedFrames: 0','droppedFrames: 40').Replace('cadenceSkippedFrames: 0','cadenceSkippedFrames: 32').Replace('replacedFrames: 9','replacedFrames: 2')) $start $end 'Cinema1080p24'
+$delta = Compare-SessionCounters $first $second
+if ($session -ne 'ignored' -or $delta.senderDroppedFramesTotal -ne 40 -or $delta.cadenceSkipped -ne 32 -or
+    $delta.captureReplaced -ne 'unavailable' -or $delta.encoderBackpressure -ne 'unavailable' -or
+    $delta.surfaceReleasedScheduled -ne 0) { throw 'Counter deltas must preserve zeros and reject missing or reset counters.' }
 Write-Output 'Measurement parser tests passed.'
