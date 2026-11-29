@@ -12,6 +12,14 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/local_test.ps1"
 if (!$ProjectRoot) { $ProjectRoot = $LocalProjectRoot }
 $project = Get-TestProject $ProjectRoot
+$buildVolume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($project.Root))
+$freeBytes = $buildVolume.AvailableFreeSpace
+if ($freeBytes -lt 10000000000) {
+    throw "Release build requires at least 10 GB of available space on $($buildVolume.Name)."
+}
+if ($freeBytes -lt 20000000000) {
+    Write-Warning "Only $([math]::Round($freeBytes / 1000000000, 1)) GB remains on $($buildVolume.Name)."
+}
 $flutter = Resolve-TestTool flutter
 $pub = if (!$RefreshDependencies) { '--no-pub' }
 $result = [ordered]@{ ReceiverApk = $null; SenderExe = $null; BuildMode = 'release' }

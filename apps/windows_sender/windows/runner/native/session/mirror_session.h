@@ -16,8 +16,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -51,7 +53,16 @@ class MirrorSession {
     std::uint64_t encoded_done_us = 0;
   };
 
+  bool StartVideoEncoder(const VideoStreamConfig& config,
+                         const DisplayCapture& capture,
+                         std::string* error);
+  void ReleaseSessionResources();
+  void FailVideoEncoder(
+      const std::string& error,
+      const char* user_message = "The H.264 encoder stopped producing video.");
   void EncodeLoop();
+  void SendEncodedAccessUnits(const std::vector<EncodedAccessUnit>& access_units,
+                              std::uint64_t encode_done_us);
   void AudioLoop();
   void SendLoop();
   void ControlLoop();
@@ -94,6 +105,7 @@ class MirrorSession {
   std::unique_ptr<DisplayCapture> capture_;
   H264Encoder encoder_;
   VideoTransportClient transport_;
+  std::optional<std::promise<bool>> encoder_launch_;
   std::thread encode_thread_;
   std::thread audio_thread_;
   std::thread send_thread_;

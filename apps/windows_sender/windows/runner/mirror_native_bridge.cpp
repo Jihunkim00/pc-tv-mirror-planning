@@ -354,6 +354,16 @@ EncodableValue ToEncodable(const pctv::NativeSnapshot& snapshot) {
       EncodableValue(snapshot.capture_interval_from_source_max_ms);
   map[EncodableValue("receiverMaxFps")] =
       EncodableValue(snapshot.receiver_max_fps);
+  map[EncodableValue("requestedEncoderMode")] = EncodableValue(snapshot.requested_encoder_mode);
+  map[EncodableValue("effectiveEncoderMode")] = EncodableValue(snapshot.effective_encoder_mode);
+  map[EncodableValue("encoderFallbackReason")] = EncodableValue(snapshot.encoder_fallback_reason);
+  map[EncodableValue("encoderAdapter")] = EncodableValue(snapshot.encoder_adapter);
+  map[EncodableValue("encoderClsid")] = EncodableValue(snapshot.encoder_clsid);
+  map[EncodableValue("verifiedEncoderOptions")] = EncodableValue(snapshot.verified_encoder_options);
+  map[EncodableValue("hardwareEncodeP50Ms")] = EncodableValue(snapshot.hardware_encode_p50_ms);
+  map[EncodableValue("hardwareEncodeP95Ms")] = EncodableValue(snapshot.hardware_encode_p95_ms);
+  map[EncodableValue("hardwareEncodeP99Ms")] = EncodableValue(snapshot.hardware_encode_p99_ms);
+  map[EncodableValue("hardwarePendingFrames")] = EncodableValue(snapshot.hardware_pending_frames);
   map[EncodableValue("selectedEncoderName")] =
       EncodableValue(snapshot.selected_encoder_name);
   map[EncodableValue("selectedEncoderHardware")] =

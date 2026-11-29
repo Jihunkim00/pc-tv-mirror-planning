@@ -113,6 +113,7 @@ class DisplayCapture {
       std::string* error);
   CapturePipelineTimingSnapshot timing_snapshot() const;
   void Stop();
+  std::optional<LUID> adapter_luid() const;
 
  private:
   FramePacingTrace* const pacing_trace_;

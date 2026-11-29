@@ -34,6 +34,34 @@ Use the same release artifacts, surface, display, and pattern for each trial. Th
 
 `-SourceCommit` records the full commit SHA in the result and performance files. A Git checkout is checked against its HEAD. When using an archive with `-SkipBuild`, record the archive revision and keep the hashes of the exact APK, Sender executable, and Flutter AOT bundle used across the trials.
 
+### Windows H.264 encoder modes
+
+Windows Sender defaults to the Microsoft software H.264 encoder. Set the
+process environment variable **PCTV_MIRROR_ENCODER_MODE** to **software**,
+**auto**, or **hardware_required** before launching it. The performance
+entry point accepts the same values through **-EncoderMode**. Start a new
+Sender process when changing modes.
+
+**auto** tries a compatible Media Foundation hardware encoder and falls back
+to software when initialization fails for a software-compatible profile.
+**hardware_required** surfaces initialization failures. A hardware error during
+streaming ends the current session. A new session negotiates fresh codec
+configuration and starts with an IDR. The 4K experiment retains its hardware
+requirement and existing profile fallback.
+
+For matched comparisons, use **-SkipBuild** with the same Sender executable
+and Receiver APK. The optional **-SenderExecutablePath** and **-ReceiverApkPath**
+parameters identify those exact artifacts. Inspect the requested/effective modes,
+adapter, CLSID, verified settings and fallback reason in both boundary diagnostics.
+For an initialization fallback test, launch **auto** with the process environment
+variable **PCTV_MIRROR_TEST_FAIL_HARDWARE_ENCODER** set to **1**.
+
+The hardware path accepts CPU-backed NV12. Capture still copies the WGC texture
+to an owned texture and a staging resource, reads it back, and converts BGRA to
+NV12 on the CPU. Use GPU Video Encode counters to confirm hardware activity.
+The hardware latency percentiles measure accepted input to observed MFT output
+on the Sender clock.
+
 ### Frame pacing traces
 
 Add `-FramePacingTrace` to a Performance run built with PR16 or later. The harness saves `sender-pacing.csv`, `receiver-pacing.csv`, and `frame-pacing.json` after the session ends. Add `-ReadSenderClipboard -BoundaryDiagnostics` to obtain the applied profile and its long-gap thresholds. The Sender holds up to 98,304 events and the Receiver holds up to 65,536 events in memory for the opt-in session. Each app writes once on disconnect. The trace is unavailable if it fills or does not cover both measurement boundaries.

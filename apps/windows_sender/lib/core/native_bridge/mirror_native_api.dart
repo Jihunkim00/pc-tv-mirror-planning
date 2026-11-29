@@ -292,6 +292,16 @@ final class NativeSessionSnapshot {
     this.captureIntervalFromSourceP95Ms = 0,
     this.captureIntervalFromSourceMaxMs = 0,
     this.staleVideoDroppedFps = 0,
+    this.requestedEncoderMode = 'software',
+    this.effectiveEncoderMode = 'unavailable',
+    this.encoderFallbackReason = '',
+    this.encoderAdapter = '',
+    this.encoderClsid = '',
+    this.verifiedEncoderOptions = '',
+    this.hardwareEncodeP50Ms = 0,
+    this.hardwareEncodeP95Ms = 0,
+    this.hardwareEncodeP99Ms = 0,
+    this.hardwarePendingFrames = 0,
     this.selectedEncoderName = 'unknown',
     this.selectedEncoderHardware = false,
     this.selectedEncoderAsync = false,
@@ -611,6 +621,16 @@ final class NativeSessionSnapshot {
   final double captureIntervalFromSourceP95Ms;
   final double captureIntervalFromSourceMaxMs;
   final double staleVideoDroppedFps;
+  final String requestedEncoderMode;
+  final String effectiveEncoderMode;
+  final String encoderFallbackReason;
+  final String encoderAdapter;
+  final String encoderClsid;
+  final String verifiedEncoderOptions;
+  final double hardwareEncodeP50Ms;
+  final double hardwareEncodeP95Ms;
+  final double hardwareEncodeP99Ms;
+  final int hardwarePendingFrames;
   final String selectedEncoderName;
   final bool selectedEncoderHardware;
   final bool selectedEncoderAsync;
@@ -1121,6 +1141,16 @@ final class NativeSessionSnapshot {
         defaultValue: 33.333,
       ),
       staleVideoDroppedFps: _readOptionalDouble(json, 'staleVideoDroppedFps'),
+      requestedEncoderMode: _readOptionalString(json, 'requestedEncoderMode'),
+      effectiveEncoderMode: _readOptionalString(json, 'effectiveEncoderMode'),
+      encoderFallbackReason: _readOptionalString(json, 'encoderFallbackReason'),
+      encoderAdapter: _readOptionalString(json, 'encoderAdapter'),
+      encoderClsid: _readOptionalString(json, 'encoderClsid'),
+      verifiedEncoderOptions: _readOptionalString(json, 'verifiedEncoderOptions'),
+      hardwareEncodeP50Ms: _readOptionalDouble(json, 'hardwareEncodeP50Ms'),
+      hardwareEncodeP95Ms: _readOptionalDouble(json, 'hardwareEncodeP95Ms'),
+      hardwareEncodeP99Ms: _readOptionalDouble(json, 'hardwareEncodeP99Ms'),
+      hardwarePendingFrames: _readOptionalInt(json, 'hardwarePendingFrames'),
       selectedEncoderName: _readOptionalString(json, 'selectedEncoderName'),
       selectedEncoderHardware: _readOptionalBool(
         json,

@@ -19,6 +19,9 @@ param(
     [switch]$ReadSenderClipboard,
     [string]$SenderDiagnosticsFile,
     [switch]$SkipBuild,
+    [string]$SenderExecutablePath,
+    [string]$ReceiverApkPath,
+    [ValidateSet('software','auto','hardware_required')][string]$EncoderMode,
     [switch]$RefreshDependencies,
     [switch]$LegacyCoroutineToolset,
     [ValidateSet('Auto','Direct','AdbForward')][string]$Network = 'Auto',
@@ -49,6 +52,9 @@ $senderTrace = Join-Path $directory 'sender-pacing.csv'
 $receiverTrace = Join-Path $directory 'receiver-pacing.csv'
 try {
     $project = Get-TestProject $ProjectRoot
+    if (($SenderExecutablePath -or $ReceiverApkPath) -and !$SkipBuild) {
+        throw 'Binary path overrides require -SkipBuild.'
+    }
     if ($BoundaryDiagnostics -and (!$ReadSenderClipboard -and !$SenderDiagnosticsFile -or $DurationSeconds -lt 10)) {
         throw 'Boundary diagnostics require a diagnostics source and at least 10 seconds of measurement.'
     }
@@ -69,7 +75,7 @@ try {
     if ($Serial) { $emulatorOptions.Serial = $Serial }
     $device = & "$PSScriptRoot/start_emulator.ps1" @emulatorOptions
     $result.device = $device
-    $build = $null
+    $build = @{ SenderExe = $SenderExecutablePath; ReceiverApk = $ReceiverApkPath }
     if (!$SkipBuild) {
         $buildOptions = @{ ProjectRoot = $project.Root; AndroidTarget = $device.BuildTarget
             BuildTimeoutSeconds = $BuildTimeoutSeconds; RefreshDependencies = $RefreshDependencies
@@ -86,6 +92,7 @@ try {
     $receiverPid = Get-ReceiverPid $sdk.Adb $serial $project.ApplicationId
     $senderOptions = @{ ProjectRoot = $project.Root; ExecutablePath = $build.SenderExe
         SettingsDirectory = (Join-Path $directory 'sender-settings') }
+    if ($EncoderMode) { $senderOptions.EncoderMode = $EncoderMode }
     if ($FramePacingTrace) { $senderOptions.PacingTracePath = $senderTrace }
     $sender = & "$PSScriptRoot/start_sender.ps1" @senderOptions
     $result.sender = [ordered]@{ pid = $sender.ProcessId; executable = $sender.Executable; reused = $sender.Reused }

@@ -5,17 +5,117 @@
 #include "native/video/h264_encoder.h"
 
 #include <codecapi.h>
+#include <dxgi1_2.h>
+#include <mfidl.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <windows.h>
 #include <wmcodecdsp.h>
 
 #include <algorithm>
+#include <array>
+#include <condition_variable>
+#include <limits>
 #include <chrono>
 #include <sstream>
 
 namespace pctv {
+
+class HardwareEncoderEvents
+    : public winrt::implements<HardwareEncoderEvents, IMFAsyncCallback> {
+ public:
+  explicit HardwareEncoderEvents(winrt::com_ptr<IMFMediaEventGenerator> source)
+      : source_(std::move(source)) {}
+
+  HRESULT Start() { return source_->BeginGetEvent(this, nullptr); }
+
+  HRESULT STDMETHODCALLTYPE GetParameters(DWORD*, DWORD*) noexcept override {
+    return E_NOTIMPL;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* result) noexcept override {
+    winrt::com_ptr<IMFMediaEvent> event;
+    HRESULT hr = source_->EndGetEvent(result, event.put());
+    MediaEventType type = MEUnknown;
+    if (SUCCEEDED(hr)) {
+      hr = event->GetType(&type);
+    }
+    if (SUCCEEDED(hr)) {
+      HRESULT event_status = S_OK;
+      hr = event->GetStatus(&event_status);
+      if (SUCCEEDED(hr)) {
+        hr = event_status;
+      }
+    }
+    std::lock_guard lock(mutex_);
+    if (stopped_) {
+      return S_OK;
+    }
+    if (SUCCEEDED(hr) && count_ == events_.size()) {
+      hr = MF_E_NOTACCEPTING;
+    }
+    if (SUCCEEDED(hr)) {
+      events_[(head_ + count_++) % events_.size()] = type;
+      hr = source_->BeginGetEvent(this, nullptr);
+    }
+    failure_ = hr;
+    ready_.notify_one();
+    return S_OK;
+  }
+
+  HRESULT Next(std::chrono::steady_clock::time_point deadline,
+               MediaEventType* type) {
+    std::unique_lock lock(mutex_);
+    ready_.wait_until(lock, deadline, [this]() {
+      return stopped_ || FAILED(failure_) || count_ != 0;
+    });
+    if (FAILED(failure_)) {
+      return failure_;
+    }
+    if (count_ == 0 || stopped_) {
+      return S_FALSE;
+    }
+    *type = events_[head_];
+    head_ = (head_ + 1) % events_.size();
+    --count_;
+    return S_OK;
+  }
+
+  void Stop() {
+    std::lock_guard lock(mutex_);
+    stopped_ = true;
+    ready_.notify_all();
+  }
+
+ private:
+  winrt::com_ptr<IMFMediaEventGenerator> source_;
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  std::array<MediaEventType, 32> events_{};
+  std::size_t head_ = 0;
+  std::size_t count_ = 0;
+  HRESULT failure_ = S_OK;
+  bool stopped_ = false;
+};
+
 namespace {
+
+constexpr std::size_t kMaxHardwarePending = 8;
+// Keep producer-side bounds consistent with the existing video wire format.
+constexpr std::size_t kMaxAccessUnitBytes = 8 * 1024 * 1024;
+constexpr std::size_t kMaxParameterSetBytes = 64 * 1024;
+constexpr std::uint64_t kHardwareStallUs = 500'000;
+
+const char* ModeName(EncoderMode mode) {
+  switch (mode) {
+    case EncoderMode::kAuto:
+      return "auto";
+    case EncoderMode::kHardwareRequired:
+      return "hardware_required";
+    default:
+      return "software";
+  }
+}
 
 constexpr std::uint64_t kRollingWindowUs = 5'000'000;
 
@@ -56,7 +156,8 @@ double Average(const std::deque<std::pair<std::uint64_t, double>>& samples) {
   return total / static_cast<double>(samples.size());
 }
 
-double P95(std::deque<std::pair<std::uint64_t, double>> samples) {
+double Percentile(const std::deque<std::pair<std::uint64_t, double>>& samples,
+                  std::size_t percentile) {
   if (samples.empty()) {
     return 0.0;
   }
@@ -66,7 +167,11 @@ double P95(std::deque<std::pair<std::uint64_t, double>> samples) {
     values.push_back(sample.second);
   }
   std::sort(values.begin(), values.end());
-  return values[((values.size() - 1) * 95) / 100];
+  return values[((values.size() - 1) * percentile) / 100];
+}
+
+double P95(const std::deque<std::pair<std::uint64_t, double>>& samples) {
+  return Percentile(samples, 95);
 }
 
 std::string HResultText(const char* operation, HRESULT hr) {
@@ -93,13 +198,6 @@ std::string VideoFormatText(const char* prefix, const VideoStreamConfig& config)
 bool StartsWithStartCode(const std::vector<std::uint8_t>& bytes) {
   return bytes.size() >= 4 && bytes[0] == 0 && bytes[1] == 0 &&
          (bytes[2] == 1 || (bytes[2] == 0 && bytes[3] == 1));
-}
-
-std::uint32_t ReadU32(const std::uint8_t* data) {
-  return (static_cast<std::uint32_t>(data[0]) << 24) |
-         (static_cast<std::uint32_t>(data[1]) << 16) |
-         (static_cast<std::uint32_t>(data[2]) << 8) |
-         static_cast<std::uint32_t>(data[3]);
 }
 
 void AppendStartCode(std::vector<std::uint8_t>* output) {
@@ -141,7 +239,7 @@ struct NalUnitRange {
 };
 
 std::vector<NalUnitRange> FindNalUnits(
-    const std::vector<std::uint8_t>& annex_b) {
+    const std::vector<std::uint8_t>& annex_b, bool require_payload = false) {
   std::vector<NalUnitRange> units;
   std::size_t start = FindStartCode(annex_b, 0);
   if (start == std::string::npos) {
@@ -160,6 +258,8 @@ std::vector<NalUnitRange> FindNalUnits(
     if (payload_offset < end_offset) {
       units.push_back(
           {payload_offset, end_offset, annex_b[payload_offset] & 0x1F});
+    } else if (require_payload) {
+      return {};
     }
     start = next_start;
   }
@@ -233,9 +333,10 @@ std::string WideToUtf8(const wchar_t* value) {
   if (size <= 1) {
     return {};
   }
-  std::string output(static_cast<std::size_t>(size - 1), '\0');
+  std::string output(static_cast<std::size_t>(size), '\0');
   WideCharToMultiByte(CP_UTF8, 0, value, -1, output.data(), size, nullptr,
                       nullptr);
+  output.pop_back();
   return output;
 }
 
@@ -326,12 +427,14 @@ void ApplyLowLatencyOptions(IMFTransform* transform,
 }
 
 std::vector<std::uint8_t> ConvertLengthPrefixedToAnnexB(
-    const std::vector<std::uint8_t>& bytes) {
+    const std::vector<std::uint8_t>& bytes, std::uint32_t length_size) {
   std::vector<std::uint8_t> output;
   std::size_t offset = 0;
-  while (offset + 4 <= bytes.size()) {
-    const std::uint32_t length = ReadU32(bytes.data() + offset);
-    offset += 4;
+  while (offset + length_size <= bytes.size()) {
+    std::uint32_t length = 0;
+    for (std::uint32_t i = 0; i < length_size; ++i) {
+      length = (length << 8) | bytes[offset++];
+    }
     if (length == 0 || offset + length > bytes.size()) {
       return {};
     }
@@ -414,13 +517,47 @@ std::vector<std::uint8_t> BlobAttribute(IMFAttributes* attributes,
 
 }  // namespace
 
+EncoderMode ParseEncoderMode(std::wstring_view value) {
+  if (value == L"auto") {
+    return EncoderMode::kAuto;
+  }
+  if (value == L"hardware_required") {
+    return EncoderMode::kHardwareRequired;
+  }
+  return EncoderMode::kSoftware;
+}
+
+EncoderMode RequestedEncoderMode() {
+  wchar_t value[24]{};
+  const DWORD length =
+      GetEnvironmentVariableW(L"PCTV_MIRROR_ENCODER_MODE", value, ARRAYSIZE(value));
+  return length < ARRAYSIZE(value) ? ParseEncoderMode({value, length})
+                                   : EncoderMode::kSoftware;
+}
+
+std::vector<std::uint8_t> NormalizeHardwareH264Sample(
+    const std::vector<std::uint8_t>& encoded,
+    std::uint32_t advertised_nal_length_size) {
+  if (encoded.empty() || encoded.size() > kMaxAccessUnitBytes ||
+      advertised_nal_length_size > 4) {
+    return {};
+  }
+  if (advertised_nal_length_size != 0) {
+    // A length prefix can itself begin with 00 00 01. Honor avcC metadata.
+    return ConvertLengthPrefixedToAnnexB(encoded, advertised_nal_length_size);
+  }
+  return StartsWithStartCode(encoded) ? encoded
+                                     : ConvertLengthPrefixedToAnnexB(encoded, 4);
+}
+
 H264Encoder::H264Encoder() = default;
 
 H264Encoder::~H264Encoder() {
   Stop();
 }
 
-bool H264Encoder::Start(const VideoStreamConfig& config, std::string* error) {
+bool H264Encoder::Start(const VideoStreamConfig& config, std::string* error,
+                        std::optional<LUID> capture_adapter) {
   Stop();
   if (config.width < 16 || config.height < 16 || config.fps <= 0 ||
       config.bitrate_kbps <= 0 || config.keyframe_interval_frames <= 0) {
@@ -428,72 +565,49 @@ bool H264Encoder::Start(const VideoStreamConfig& config, std::string* error) {
     return false;
   }
   config_ = config;
+  const auto mode = RequestedEncoderMode();
   {
     std::scoped_lock lock(diagnostics_mutex_);
     diagnostics_ = H264EncoderDiagnostics{};
+    diagnostics_.requested_encoder_mode = ModeName(mode);
     diagnostics_.encoder_input_format = VideoFormatText("NV12", config_);
     diagnostics_.encoder_output_format = VideoFormatText("H.264", config_);
-  diagnostics_.keyframe_interval_frames = config_.keyframe_interval_frames;
-  process_input_samples_.clear();
-  process_output_samples_.clear();
-  nv12_copy_samples_.clear();
-  sample_prepare_samples_.clear();
-  capture_to_encoder_ready_samples_.clear();
+    diagnostics_.keyframe_interval_frames = config_.keyframe_interval_frames;
   }
-  encoder_backpressure_count_ = 0;
-  encoder_backpressure_dropped_frames_ = 0;
 
-  HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-  if (Failed(hr, "MFStartup", error)) {
+  if (Failed(MFStartup(MF_VERSION, MFSTARTUP_LITE), "MFStartup", error)) {
     return false;
   }
   mf_started_ = true;
 
   std::string hardware_error;
-  if (CreateHardwareEncoder(&hardware_error)) {
-    ApplyLowLatencyOptions(transform_.get(), config_.keyframe_interval_frames,
-                           &diagnostics_);
-    if (!ConfigureTypes(error)) {
-      if (config_.require_hardware_encoder) {
-        Stop();
-        return false;
-      }
-      Log("Hardware H.264 encoder rejected NV12 input; falling back: " +
-          *error);
-      transform_ = nullptr;
-      {
-        std::scoped_lock lock(diagnostics_mutex_);
-        diagnostics_ = H264EncoderDiagnostics{};
-        AppendOption(&diagnostics_.unsupported_encoder_options,
-                     hardware_error);
-      }
-    }
+  if (mode != EncoderMode::kSoftware &&
+      !CreateHardwareEncoder(capture_adapter, &hardware_error)) {
+    std::scoped_lock lock(diagnostics_mutex_);
+    diagnostics_.encoder_fallback_reason = hardware_error;
   }
-
   if (!transform_) {
-    if (config_.require_hardware_encoder) {
+    if (mode == EncoderMode::kHardwareRequired || config_.require_hardware_encoder) {
       *error = hardware_error.empty()
-                   ? "Hardware H.264 encoder is required for this profile"
+                   ? "This profile requires the opt-in hardware H.264 encoder"
                    : hardware_error;
       Stop();
       return false;
     }
+
     if (!CreateSoftwareEncoder(error)) {
       Stop();
       return false;
     }
     ApplyLowLatencyOptions(transform_.get(), config_.keyframe_interval_frames,
                            &diagnostics_);
-
-    if (!ConfigureTypes(error)) {
+    if (!ConfigureTypes(error) || !BeginStream(error)) {
       Stop();
       return false;
     }
+    diagnostics_.effective_encoder_mode = "software";
   }
 
-  transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-  transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-  transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
   sequence_header_.clear();
   parameter_sets_ = {};
   first_pts_us_ = 0;
@@ -539,6 +653,28 @@ bool H264Encoder::Encode(const Nv12Frame& frame,
     return false;
   }
 
+  if (hardware_events_) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(4);
+    if (!PumpHardwareEvents(output, deadline, true, error)) {
+      return false;
+    }
+    if (need_input_ == 0 || submitted_.size() >= kMaxHardwarePending) {
+      ++encoder_backpressure_count_;
+      ++encoder_backpressure_dropped_frames_;
+      {
+        std::scoped_lock lock(diagnostics_mutex_);
+        diagnostics_.encoder_backpressure_count = encoder_backpressure_count_;
+        diagnostics_.encoder_backpressure_dropped_frames =
+            encoder_backpressure_dropped_frames_;
+      }
+      if (backpressure_dropped != nullptr) {
+        *backpressure_dropped = true;
+      }
+      return true;
+    }
+  }
+
   const auto sample_prepare_started_us = NowUs();
   winrt::com_ptr<IMFSample> sample;
   winrt::com_ptr<IMFMediaBuffer> buffer;
@@ -582,10 +718,22 @@ bool H264Encoder::Encode(const Nv12Frame& frame,
     first_pts_us_ = frame.pts_us;
     first_pts_set_ = true;
   }
+  if (hardware_events_ &&
+      (frame.pts_us < first_pts_us_ ||
+       frame.pts_us - first_pts_us_ > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max()) / 10)) {
+    *error = "Hardware H.264 input PTS is out of range";
+    return false;
+  }
   const LONGLONG sample_time =
       static_cast<LONGLONG>((frame.pts_us - first_pts_us_) * 10);
   sample->SetSampleTime(sample_time);
   sample->SetSampleDuration(10'000'000 / config_.fps);
+  if (hardware_events_ &&
+      (sample_time < 0 || (last_hardware_input_time_ &&
+                           sample_time <= *last_hardware_input_time_))) {
+    *error = "Hardware H.264 input PTS is not strictly increasing";
+    return false;
+  }
 
   if (force_next_key_frame_.load() && !ForceNextKeyFrame(error)) {
     return false;
@@ -617,12 +765,31 @@ bool H264Encoder::Encode(const Nv12Frame& frame,
   }
 
   auto input_start_us = NowUs();
-  hr = transform_->ProcessInput(0, sample.get(), 0);
+  hr = transform_->ProcessInput(input_stream_id_, sample.get(), 0);
   auto input_done_us = NowUs();
   RecordProcessInputDuration(input_done_us, UsToMs(input_done_us - input_start_us));
   {
     std::scoped_lock lock(diagnostics_mutex_);
     ++diagnostics_.process_input_calls;
+  }
+  if (hardware_events_) {
+    if (Failed(hr, "Hardware H.264 ProcessInput after NeedInput", error)) {
+      return false;
+    }
+    --need_input_;
+    last_hardware_input_time_ = sample_time;
+    submitted_.emplace_back(sample_time, input_done_us);
+    {
+      std::scoped_lock lock(diagnostics_mutex_);
+      ++diagnostics_.process_input_accepted;
+      diagnostics_.hardware_pending_frames = static_cast<int>(submitted_.size());
+    }
+    if (input_accepted != nullptr) {
+      *input_accepted = true;
+    }
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(8);
+    return PumpHardwareEvents(output, deadline, false, error);
   }
   if (hr == MF_E_NOTACCEPTING) {
     ++encoder_backpressure_count_;
@@ -639,7 +806,7 @@ bool H264Encoder::Encode(const Nv12Frame& frame,
       ++diagnostics_.process_input_retries;
     }
     input_start_us = NowUs();
-    hr = transform_->ProcessInput(0, sample.get(), 0);
+    hr = transform_->ProcessInput(input_stream_id_, sample.get(), 0);
     input_done_us = NowUs();
     RecordProcessInputDuration(input_done_us,
                                UsToMs(input_done_us - input_start_us));
@@ -680,11 +847,7 @@ void H264Encoder::RequestKeyFrame() {
 }
 
 void H264Encoder::Stop() {
-  if (transform_) {
-    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-    transform_ = nullptr;
-  }
+  ReleaseTransform();
   sequence_header_.clear();
   parameter_sets_ = {};
   first_pts_us_ = 0;
@@ -705,6 +868,8 @@ void H264Encoder::Stop() {
     nv12_copy_samples_.clear();
     sample_prepare_samples_.clear();
     capture_to_encoder_ready_samples_.clear();
+    hardware_encode_samples_.clear();
+    diagnostics_.hardware_pending_frames = 0;
   }
   if (mf_started_) {
     MFShutdown();
@@ -712,65 +877,280 @@ void H264Encoder::Stop() {
   }
 }
 
-bool H264Encoder::CreateHardwareEncoder(std::string* error) {
-  MFT_REGISTER_TYPE_INFO output_info{};
-  output_info.guidMajorType = MFMediaType_Video;
-  output_info.guidSubtype = MFVideoFormat_H264;
+bool H264Encoder::BeginStream(std::string* error) {
+  const auto flush = transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+  const auto begin = transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+  const auto start = transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+  if (!hardware_events_) {
+    return true;
+  }
+  hardware_stream_started_ = SUCCEEDED(start);
+  if (Failed(flush, "Hardware H.264 flush", error) ||
+      Failed(begin, "Hardware H.264 begin streaming", error) ||
+      Failed(start, "Hardware H.264 start of stream", error) ||
+      Failed(hardware_events_->Start(), "Hardware H.264 BeginGetEvent", error)) {
+    return false;
+  }
+  std::vector<EncodedAccessUnit> unused;
+  if (!PumpHardwareEvents(&unused, std::chrono::steady_clock::now() +
+                                    std::chrono::milliseconds(750),
+                          true, error)) {
+    return false;
+  }
+  if (need_input_ == 0) {
+    *error = "Hardware H.264 MFT did not request input after startup";
+    return false;
+  }
+  return true;
+}
 
-  IMFActivate** activates = nullptr;
-  UINT32 count = 0;
-  const HRESULT hr = MFTEnumEx(
-      MFT_CATEGORY_VIDEO_ENCODER,
-      MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, nullptr,
-      &output_info, &activates, &count);
-  if (FAILED(hr) || count == 0 || activates == nullptr) {
-    if (error != nullptr) {
-      *error = FAILED(hr) ? HResultText("MFTEnumEx(H.264 hardware)", hr)
-                          : "No hardware H.264 encoder MFT was registered";
+void H264Encoder::ReleaseTransform() {
+  if (hardware_events_) {
+    hardware_events_->Stop();
+  }
+  if (transform_) {
+    if (!hardware_events_ || hardware_stream_started_) {
+      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, input_stream_id_);
+      if (hardware_events_) {
+        // A live TCP session discards delayed frames on stop; a drain would
+        // require keeping the old stream and decoder configuration alive.
+        transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+      }
+      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
     }
-    if (activates != nullptr) {
-      CoTaskMemFree(activates);
+    if (const auto shutdown = transform_.try_as<IMFShutdown>(); hardware_activation_ && shutdown) {
+      shutdown->Shutdown();
     }
+  }
+  hardware_events_ = nullptr;
+  transform_ = nullptr;
+  if (hardware_activation_) {
+    hardware_activation_->ShutdownObject();
+    hardware_activation_ = nullptr;
+  }
+  input_stream_id_ = 0;
+  output_stream_id_ = 0;
+  need_input_ = 0;
+  hardware_stream_started_ = false;
+  submitted_.clear();
+  last_hardware_input_time_.reset();
+  nal_length_size_ = 0;
+}
+
+bool H264Encoder::CreateHardwareEncoder(std::optional<LUID> capture_adapter,
+                                        std::string* error) {
+  wchar_t force_failure[2]{};
+  if (GetEnvironmentVariableW(L"PCTV_MIRROR_TEST_FAIL_HARDWARE_ENCODER",
+                              force_failure, ARRAYSIZE(force_failure)) == 1 &&
+      force_failure[0] == L'1') {
+    *error = "Injected hardware H.264 initialization failure";
     return false;
   }
 
-  bool created = false;
-  for (UINT32 index = 0; index < count && !created; ++index) {
-    IMFActivate* activate = activates[index];
-    LPWSTR friendly_name = nullptr;
-    UINT32 name_length = 0;
-    std::string name = "Hardware H.264 encoder MFT";
-    if (SUCCEEDED(activate->GetAllocatedString(
-            MFT_FRIENDLY_NAME_Attribute, &friendly_name, &name_length))) {
-      const auto utf8_name = WideToUtf8(friendly_name);
-      if (!utf8_name.empty()) {
-        name = utf8_name;
+  const auto initial_diagnostics = diagnostics();
+  MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
+  MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
+  constexpr UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+  const auto enumerate_adapter = reinterpret_cast<decltype(&MFTEnum2)>(
+      GetProcAddress(GetModuleHandleW(L"mfplat.dll"), "MFTEnum2"));
+
+  auto try_candidates = [&](const DXGI_ADAPTER_DESC1* adapter) {
+    IMFActivate** raw = nullptr;
+    UINT32 count = 0;
+    HRESULT hr;
+    if (adapter != nullptr) {
+      winrt::com_ptr<IMFAttributes> filter;
+      hr = MFCreateAttributes(filter.put(), 1);
+      if (SUCCEEDED(hr)) {
+        hr = filter->SetBlob(MFT_ENUM_ADAPTER_LUID,
+                             reinterpret_cast<const UINT8*>(&adapter->AdapterLuid),
+                             sizeof(LUID));
       }
-      CoTaskMemFree(friendly_name);
+      if (SUCCEEDED(hr)) {
+        hr = enumerate_adapter(MFT_CATEGORY_VIDEO_ENCODER, flags, &input,
+                               &output, filter.get(), &raw, &count);
+      }
+    } else {
+      hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &input, &output,
+                     &raw, &count);
     }
+    bool selected = false;
+    if (FAILED(hr)) {
+      AppendOption(error, HResultText(adapter ? "MFTEnum2" : "MFTEnumEx", hr));
+    }
+    for (UINT32 i = 0; i < count; ++i) {
+      winrt::com_ptr<IMFActivate> candidate;
+      candidate.attach(raw[i]);
+      if (selected || !candidate) {
+        continue;
+      }
+      LPWSTR friendly = nullptr;
+      candidate->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &friendly, nullptr);
+      const auto name = WideToUtf8(friendly);
+      CoTaskMemFree(friendly);
+      GUID clsid{};
+      wchar_t clsid_text[39]{};
+      if (SUCCEEDED(candidate->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid))) {
+        StringFromGUID2(clsid, clsid_text, ARRAYSIZE(clsid_text));
+      }
+      std::string candidate_error;
+      hr = candidate->ActivateObject(IID_PPV_ARGS(transform_.put()));
+      hardware_activation_ = candidate;
+      if (!Failed(hr, "ActivateObject(H.264 hardware)", &candidate_error)) {
+        winrt::com_ptr<IMFAttributes> attributes;
+        UINT32 asynchronous = FALSE;
+        UINT32 aware = FALSE;
+        auto events = transform_.try_as<IMFMediaEventGenerator>();
+        DWORD inputs = 0;
+        DWORD outputs = 0;
+        if (SUCCEEDED(transform_->GetAttributes(attributes.put())) &&
+            SUCCEEDED(attributes->GetUINT32(MF_TRANSFORM_ASYNC, &asynchronous)) &&
+            asynchronous && events && transform_.try_as<IMFShutdown>() &&
+            !Failed(attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE),
+                    "MF_TRANSFORM_ASYNC_UNLOCK", &candidate_error) &&
+            SUCCEEDED(transform_->GetStreamCount(&inputs, &outputs)) &&
+            inputs == 1 && outputs == 1) {
+          hr = transform_->GetStreamIDs(1, &input_stream_id_, 1, &output_stream_id_);
+          if (hr == E_NOTIMPL) {
+            input_stream_id_ = output_stream_id_ = 0;
+            hr = S_OK;
+          }
+          if (!Failed(hr, "Hardware H.264 GetStreamIDs", &candidate_error)) {
+            attributes->GetUINT32(MF_SA_D3D11_AWARE, &aware);
+            diagnostics_.selected_encoder_name = name;
+            diagnostics_.encoder_clsid = WideToUtf8(clsid_text);
+            if (adapter) {
+              std::ostringstream text;
+              text << WideToUtf8(adapter->Description) << " vendor=0x" << std::hex
+                   << adapter->VendorId << " luid=" << adapter->AdapterLuid.HighPart
+                   << ':' << adapter->AdapterLuid.LowPart;
+              diagnostics_.encoder_adapter = text.str();
+            }
+            hardware_events_ = winrt::make_self<HardwareEncoderEvents>(std::move(events));
+            ApplyLowLatencyOptions(transform_.get(), config_.keyframe_interval_frames,
+                                   &diagnostics_);
+            diagnostics_.selected_encoder_async = true;
+            diagnostics_.encoder_d3d11_aware = aware != FALSE;
+            if (ConfigureTypes(&candidate_error) && BeginStream(&candidate_error)) {
+              diagnostics_.selected_encoder_hardware = true;
+              diagnostics_.effective_encoder_mode = "hardware";
+              selected = true;
+            }
+          }
+        } else if (candidate_error.empty()) {
+          candidate_error = "MFT lacks the required asynchronous single-stream interfaces";
+        }
+      }
+      if (!selected) {
+        AppendOption(error, name + ": " + candidate_error);
+        ReleaseTransform();
+        diagnostics_ = initial_diagnostics;
+      }
+    }
+    CoTaskMemFree(raw);
+    return selected;
+  };
 
-    winrt::com_ptr<IMFTransform> candidate;
-    const HRESULT activate_hr =
-        activate->ActivateObject(IID_PPV_ARGS(candidate.put()));
-    if (SUCCEEDED(activate_hr)) {
-      transform_ = std::move(candidate);
-      diagnostics_.selected_encoder_name = name;
-      diagnostics_.selected_encoder_hardware = true;
-      created = true;
-      Log("Selected hardware H.264 encoder: " + name);
-    } else if (error != nullptr) {
-      *error = HResultText("ActivateObject(H.264 hardware encoder)",
-                           activate_hr);
+  winrt::com_ptr<IDXGIFactory1> factory;
+  bool adapter_query_available = false;
+  if (enumerate_adapter &&
+      SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())))) {
+    std::vector<DXGI_ADAPTER_DESC1> adapters;
+    for (UINT i = 0; ; ++i) {
+      winrt::com_ptr<IDXGIAdapter1> adapter;
+      if (FAILED(factory->EnumAdapters1(i, adapter.put()))) {
+        break;
+      }
+      DXGI_ADAPTER_DESC1 description{};
+      if (SUCCEEDED(adapter->GetDesc1(&description)) &&
+          !(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+        adapters.push_back(description);
+      }
+    }
+    if (capture_adapter) {
+      std::stable_partition(adapters.begin(), adapters.end(), [&](const auto& desc) {
+        return desc.AdapterLuid.LowPart == capture_adapter->LowPart &&
+               desc.AdapterLuid.HighPart == capture_adapter->HighPart;
+      });
+    }
+    adapter_query_available = !adapters.empty();
+    for (const auto& adapter : adapters) {
+      if (try_candidates(&adapter)) {
+        return true;
+      }
     }
   }
+  // Unbound enumeration supports older Windows 10 runtimes and MFTs which
+  // register no adapter. No adapter identity is claimed for that path.
+  if ((!adapter_query_available || error->empty()) && try_candidates(nullptr)) {
+    return true;
+  }
+  if (error->empty()) {
+    *error = "No registered hardware H.264 MFT accepts NV12";
+  }
+  return false;
+}
 
-  for (UINT32 index = 0; index < count; ++index) {
-    if (activates[index] != nullptr) {
-      activates[index]->Release();
+bool H264Encoder::Poll(std::vector<EncodedAccessUnit>* output, std::string* error) {
+  return !hardware_events_ ||
+         PumpHardwareEvents(output, std::chrono::steady_clock::now(), false, error);
+}
+
+bool H264Encoder::PumpHardwareEvents(
+    std::vector<EncodedAccessUnit>* output,
+    std::chrono::steady_clock::time_point deadline,
+    bool wait_for_input, std::string* error) {
+  for (std::size_t i = 0; i < 32; ++i) {
+    if (wait_for_input ? need_input_ != 0 && submitted_.size() < kMaxHardwarePending
+                       : submitted_.empty()) {
+      deadline = std::chrono::steady_clock::now();
+    }
+    MediaEventType type = MEUnknown;
+    const auto hr = hardware_events_->Next(deadline, &type);
+    if (Failed(hr, "Hardware H.264 asynchronous event", error)) {
+      return false;
+    }
+    if (hr == S_FALSE) {
+      break;
+    }
+    if (type == METransformNeedInput) {
+      if (++need_input_ > 32) {
+        *error = "Hardware H.264 MFT sent too many pending input requests";
+        return false;
+      }
+    } else if (type == METransformHaveOutput) {
+      if (!ReadAvailableOutput(output, error, true)) {
+        return false;
+      }
+    } else if (type == MEError || type == METransformDrainComplete) {
+      *error = "Unexpected hardware H.264 stream termination";
+      return false;
     }
   }
-  CoTaskMemFree(activates);
-  return created;
+  if (!submitted_.empty() && NowUs() - submitted_.front().second > kHardwareStallUs) {
+    *error = "Hardware H.264 encoder stalled with an outstanding input";
+    return false;
+  }
+  return true;
+}
+
+bool H264Encoder::ReadHardwareSampleTime(IMFSample* sample, LONGLONG* time,
+                                         std::string* error) {
+  if (FAILED(sample->GetSampleTime(time)) || submitted_.empty() ||
+      *time < 0 || *time != submitted_.front().first) {
+    *error = "Hardware H.264 output PTS does not match the oldest submitted frame";
+    return false;
+  }
+  const auto now = NowUs();
+  const auto submitted_us = submitted_.front().second;
+  submitted_.pop_front();
+  std::scoped_lock lock(diagnostics_mutex_);
+  RecordSample(&hardware_encode_samples_, now, UsToMs(now - submitted_us));
+  diagnostics_.hardware_pending_frames = static_cast<int>(submitted_.size());
+  diagnostics_.hardware_encode_p50_ms = Percentile(hardware_encode_samples_, 50);
+  diagnostics_.hardware_encode_p95_ms = Percentile(hardware_encode_samples_, 95);
+  diagnostics_.hardware_encode_p99_ms = Percentile(hardware_encode_samples_, 99);
+  return true;
 }
 
 bool H264Encoder::CreateSoftwareEncoder(std::string* error) {
@@ -782,7 +1162,8 @@ bool H264Encoder::CreateSoftwareEncoder(std::string* error) {
   }
   diagnostics_.selected_encoder_name = "Microsoft H.264 Encoder MFT";
   diagnostics_.selected_encoder_hardware = false;
-  Log("Selected software H.264 encoder fallback: Microsoft H.264 Encoder MFT");
+  diagnostics_.encoder_clsid = "{6CA50344-051A-4DED-9779-A43305165E35}";
+  Log("Selected software H.264 encoder: Microsoft H.264 Encoder MFT");
   return true;
 }
 
@@ -801,7 +1182,7 @@ bool H264Encoder::ConfigureTypes(std::string* error) {
                      config_.height);
   MFSetAttributeRatio(output_type.get(), MF_MT_FRAME_RATE, config_.fps, 1);
   MFSetAttributeRatio(output_type.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-  hr = transform_->SetOutputType(0, output_type.get(), 0);
+  hr = transform_->SetOutputType(output_stream_id_, output_type.get(), 0);
   if (Failed(hr, "SetOutputType(H264)", error)) {
     return false;
   }
@@ -818,13 +1199,54 @@ bool H264Encoder::ConfigureTypes(std::string* error) {
                      config_.height);
   MFSetAttributeRatio(input_type.get(), MF_MT_FRAME_RATE, config_.fps, 1);
   MFSetAttributeRatio(input_type.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-  hr = transform_->SetInputType(0, input_type.get(), 0);
+  hr = transform_->SetInputType(input_stream_id_, input_type.get(), 0);
   if (Failed(hr, "SetInputType(NV12)", error)) {
     return false;
   }
 
+  if (hardware_events_) {
+    winrt::com_ptr<IMFMediaType> actual;
+    UINT32 width = 0, height = 0, fps = 0, denominator = 0, bitrate = 0, profile = 0;
+    GUID subtype{};
+    if (FAILED(transform_->GetOutputCurrentType(output_stream_id_, actual.put())) ||
+        FAILED(actual->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_H264 ||
+        FAILED(MFGetAttributeSize(actual.get(), MF_MT_FRAME_SIZE, &width, &height)) ||
+        FAILED(MFGetAttributeRatio(actual.get(), MF_MT_FRAME_RATE, &fps, &denominator)) ||
+        FAILED(actual->GetUINT32(MF_MT_AVG_BITRATE, &bitrate)) ||
+        FAILED(actual->GetUINT32(MF_MT_MPEG2_PROFILE, &profile)) ||
+        width != static_cast<UINT32>(config_.width) ||
+        height != static_cast<UINT32>(config_.height) || denominator == 0 ||
+        fps != static_cast<UINT64>(config_.fps) * denominator ||
+        bitrate != static_cast<UINT32>(config_.bitrate_kbps * 1000) ||
+        profile != eAVEncH264VProfile_Main) {
+      *error = "Hardware H.264 negotiated output differs from the requested video profile";
+      return false;
+    }
+    diagnostics_.verified_encoder_options = "H.264 Main, requested dimensions/FPS/bitrate";
+    const auto codec = transform_.try_as<ICodecAPI>();
+    if (codec) {
+      const auto verify_u4 = [&](const GUID& key, ULONG expected, const char* name) {
+        VARIANT value{};
+        if (SUCCEEDED(codec->GetValue(&key, &value)) &&
+            value.vt == VT_UI4 && value.ulVal == expected) {
+          AppendOption(&diagnostics_.verified_encoder_options, name);
+        }
+        VariantClear(&value);
+      };
+      verify_u4(CODECAPI_AVEncMPVDefaultBPictureCount, 0, "B-frames=0");
+      verify_u4(CODECAPI_AVEncMPVGOPSize, config_.keyframe_interval_frames, "requested GOP");
+      verify_u4(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR, "CBR");
+      VARIANT latency{};
+      if (SUCCEEDED(codec->GetValue(&CODECAPI_AVLowLatencyMode, &latency)) &&
+          latency.vt == VT_BOOL && latency.boolVal == VARIANT_TRUE) {
+        AppendOption(&diagnostics_.verified_encoder_options, "low latency");
+      }
+      VariantClear(&latency);
+    }
+  }
+
   MFT_INPUT_STREAM_INFO input_info{};
-  hr = transform_->GetInputStreamInfo(0, &input_info);
+  hr = transform_->GetInputStreamInfo(input_stream_id_, &input_info);
   if (SUCCEEDED(hr)) {
     std::scoped_lock lock(diagnostics_mutex_);
     diagnostics_.mft_input_stream_flags = input_info.dwFlags;
@@ -892,7 +1314,7 @@ bool H264Encoder::RefreshSequenceHeaderFromCurrentType(bool require_header,
   }
 
   winrt::com_ptr<IMFMediaType> current_type;
-  HRESULT hr = transform_->GetOutputCurrentType(0, current_type.put());
+  HRESULT hr = transform_->GetOutputCurrentType(output_stream_id_, current_type.put());
   if (FAILED(hr)) {
     if (require_header) {
       *error = HResultText("IMFTransform::GetOutputCurrentType", hr);
@@ -901,8 +1323,8 @@ bool H264Encoder::RefreshSequenceHeaderFromCurrentType(bool require_header,
     return true;
   }
 
-  auto sequence_header = ConvertAvccToAnnexB(
-      BlobAttribute(current_type.get(), MF_MT_MPEG_SEQUENCE_HEADER));
+  auto blob = BlobAttribute(current_type.get(), MF_MT_MPEG_SEQUENCE_HEADER);
+  auto sequence_header = ConvertAvccToAnnexB(blob);
   if (sequence_header.empty()) {
     if (require_header) {
       *error = "H.264 sequence header is unavailable before an IDR frame";
@@ -920,6 +1342,16 @@ bool H264Encoder::RefreshSequenceHeaderFromCurrentType(bool require_header,
     return true;
   }
 
+  if (hardware_events_) {
+    if (sets.sps.size() > kMaxParameterSetBytes ||
+        sets.pps.size() > kMaxParameterSetBytes) {
+      *error = "Hardware H.264 sequence header exceeds the receiver limit";
+      return false;
+    }
+    if (blob.size() >= 7 && blob[0] == 1) {
+      nal_length_size_ = (blob[4] & 3) + 1;
+    }
+  }
   sequence_header_ = std::move(sequence_header);
   parameter_sets_ = std::move(sets);
 
@@ -933,17 +1365,19 @@ bool H264Encoder::RefreshSequenceHeaderFromCurrentType(bool require_header,
 
 bool H264Encoder::ReadAvailableOutput(
     std::vector<EncodedAccessUnit>* output,
-    std::string* error) {
+    std::string* error, bool single_output) {
   MFT_OUTPUT_STREAM_INFO stream_info{};
-  HRESULT hr = transform_->GetOutputStreamInfo(0, &stream_info);
+  HRESULT hr = transform_->GetOutputStreamInfo(output_stream_id_, &stream_info);
   if (Failed(hr, "GetOutputStreamInfo", error)) {
     return false;
   }
 
-  while (true) {
+  do {
     winrt::com_ptr<IMFSample> sample;
     winrt::com_ptr<IMFMediaBuffer> buffer;
-    if ((stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) == 0) {
+    const DWORD provides = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
+        (single_output ? MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES : 0);
+    if ((stream_info.dwFlags & provides) == 0) {
       hr = MFCreateSample(sample.put());
       if (Failed(hr, "MFCreateSample(output)", error)) {
         return false;
@@ -952,7 +1386,10 @@ bool H264Encoder::ReadAvailableOutput(
           stream_info.cbSize == 0
               ? static_cast<DWORD>(config_.width * config_.height)
               : stream_info.cbSize;
-      hr = MFCreateMemoryBuffer(buffer_size, buffer.put());
+      hr = stream_info.cbAlignment == 0 || !single_output
+               ? MFCreateMemoryBuffer(buffer_size, buffer.put())
+               : MFCreateAlignedMemoryBuffer(buffer_size, stream_info.cbAlignment - 1,
+                                             buffer.put());
       if (Failed(hr, "MFCreateMemoryBuffer(output)", error)) {
         return false;
       }
@@ -960,7 +1397,7 @@ bool H264Encoder::ReadAvailableOutput(
     }
 
     MFT_OUTPUT_DATA_BUFFER output_buffer{};
-    output_buffer.dwStreamID = 0;
+    output_buffer.dwStreamID = output_stream_id_;
     output_buffer.pSample = sample.get();
     DWORD status = 0;
     const auto output_start_us = NowUs();
@@ -978,10 +1415,18 @@ bool H264Encoder::ReadAvailableOutput(
       output_buffer.pEvents = nullptr;
     }
 
+    winrt::com_ptr<IMFSample> transform_sample;
+    if (output_buffer.pSample != sample.get()) {
+      transform_sample.attach(output_buffer.pSample);
+    }
     if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
       break;
     }
     if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+      if (single_output) {
+        *error = "Hardware H.264 MFT changed output type; a new session is required";
+        return false;
+      }
       continue;
     }
     if (FAILED(hr)) {
@@ -1015,11 +1460,62 @@ bool H264Encoder::ReadAvailableOutput(
     if (Failed(hr, "EncodedBuffer::Lock", error)) {
       return false;
     }
+    if (single_output && (current_length == 0 || current_length > max_length ||
+                          current_length > kMaxAccessUnitBytes)) {
+      contiguous->Unlock();
+      *error = "Hardware H.264 encoder returned an invalid access unit size";
+      return false;
+    }
     std::vector<std::uint8_t> encoded(data, data + current_length);
     contiguous->Unlock();
 
     auto annex_b = NormalizeAnnexB(encoded);
-    const bool key_frame = clean_point != 0;
+    bool key_frame = clean_point != 0;
+    if (single_output) {
+      const auto units = FindNalUnits(annex_b, true);
+      if (units.empty()) {
+        *error = "Hardware H.264 encoder returned invalid NAL framing";
+        return false;
+      }
+      bool has_picture = false;
+      bool has_idr = false;
+      for (const auto& unit : units) {
+        if ((annex_b[unit.payload_offset] & 0x80) || unit.type == 0) {
+          *error = "Hardware H.264 encoder returned an invalid NAL header";
+          return false;
+        }
+        has_picture |= unit.type >= 1 && unit.type <= 5;
+        has_idr |= unit.type == 5;
+      }
+      key_frame = has_idr;
+      auto sets = ExtractParameterSets(annex_b);
+      if (sets.sps.size() > kMaxParameterSetBytes ||
+          sets.pps.size() > kMaxParameterSetBytes) {
+        *error = "Hardware H.264 parameter set exceeds the receiver limit";
+        return false;
+      }
+      if (parameter_sets_.complete() &&
+          ((!sets.sps.empty() && sets.sps != parameter_sets_.sps) ||
+           (!sets.pps.empty() && sets.pps != parameter_sets_.pps))) {
+        *error = "Hardware H.264 parameter sets changed during an active stream";
+        return false;
+      }
+      if (sets.complete()) {
+        sequence_header_ = sets.sps;
+        sequence_header_.insert(sequence_header_.end(), sets.pps.begin(), sets.pps.end());
+        parameter_sets_ = std::move(sets);
+      }
+      if (!has_picture) {
+        continue;
+      }
+      if (!ReadHardwareSampleTime(raw_sample, &sample_time, error)) {
+        return false;
+      }
+      if (output_frame_index_ == 0 && !key_frame) {
+        *error = "Hardware H.264 did not begin with an IDR frame";
+        return false;
+      }
+    }
     if (key_frame) {
       if (!RefreshSequenceHeaderFromCurrentType(true, error)) {
         return false;
@@ -1040,6 +1536,10 @@ bool H264Encoder::ReadAvailableOutput(
     const auto output_pts_us =
         first_pts_us_ + static_cast<std::uint64_t>(sample_time / 10);
     const auto output_size_bytes = annex_b.size();
+    if (single_output && output_size_bytes > kMaxAccessUnitBytes) {
+      *error = "Hardware H.264 access unit exceeds the receiver limit";
+      return false;
+    }
     output->push_back({output_pts_us, key_frame, std::move(annex_b)});
     {
       std::scoped_lock lock(diagnostics_mutex_);
@@ -1066,11 +1566,7 @@ bool H264Encoder::ReadAvailableOutput(
       ++output_frame_index_;
     }
 
-    if (output_buffer.pSample != sample.get()) {
-      output_buffer.pSample->Release();
-    }
-  }
-
+  } while (!single_output);
   return true;
 }
 
@@ -1101,10 +1597,13 @@ void H264Encoder::RecordProcessOutputDuration(std::uint64_t now_us,
 
 std::vector<std::uint8_t> H264Encoder::NormalizeAnnexB(
     const std::vector<std::uint8_t>& encoded) const {
+  if (hardware_events_) {
+    return NormalizeHardwareH264Sample(encoded, nal_length_size_);
+  }
   if (StartsWithStartCode(encoded)) {
     return encoded;
   }
-  auto converted = ConvertLengthPrefixedToAnnexB(encoded);
+  auto converted = ConvertLengthPrefixedToAnnexB(encoded, 4);
   if (!converted.empty()) {
     return converted;
   }

@@ -348,6 +348,17 @@ bool DisplayCapture::Start(const std::string& source_id,
   return true;
 }
 
+std::optional<LUID> DisplayCapture::adapter_luid() const {
+  const auto device = d3d_device_.try_as<IDXGIDevice>();
+  winrt::com_ptr<IDXGIAdapter> adapter;
+  DXGI_ADAPTER_DESC description{};
+  if (device && SUCCEEDED(device->GetAdapter(adapter.put())) &&
+      SUCCEEDED(adapter->GetDesc(&description))) {
+    return description.AdapterLuid;
+  }
+  return std::nullopt;
+}
+
 bool DisplayCapture::CaptureNext(Nv12Frame* frame,
                                  int timeout_ms,
                                  std::string* error) {

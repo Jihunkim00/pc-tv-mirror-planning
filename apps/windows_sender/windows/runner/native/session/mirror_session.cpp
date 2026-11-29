@@ -645,9 +645,10 @@ NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
             error};
   }
 
-  if (!encoder_.Start(applied_video, &error)) {
+  if (!StartVideoEncoder(applied_video, *capture, &error)) {
     if ((requested_4k && IsExperimental4k30(applied_video)) ||
-        (requested_fhd60 && IsHighQuality1080p60(applied_video))) {
+        (requested_fhd60 && IsHighQuality1080p60(applied_video) &&
+         RequestedEncoderMode() != EncoderMode::kHardwareRequired)) {
       capture->Stop();
       transport_.Close();
       applied_video = requested_fhd60 ? HighQuality1080p60Fallback(options.video)
@@ -682,7 +683,7 @@ NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
                 "CAPTURE_PERMISSION_DENIED",
                 error};
       }
-      if (!encoder_.Start(applied_video, &error)) {
+      if (!StartVideoEncoder(applied_video, *capture, &error)) {
         capture->Stop();
         transport_.Close();
         return {"failed",
@@ -733,7 +734,18 @@ NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
     capture_ = std::move(capture);
   }
 
-  encode_thread_ = std::thread([this]() { EncodeLoop(); });
+  if (encoder_launch_) {
+    encoder_launch_->set_value(true);
+    encoder_launch_.reset();
+  } else {
+    encode_thread_ = std::thread([this]() {
+      const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+      EncodeLoop();
+      if (SUCCEEDED(apartment)) {
+        CoUninitialize();
+      }
+    });
+  }
   send_thread_ = std::thread([this]() { SendLoop(); });
   control_thread_ = std::thread([this]() { ControlLoop(); });
   if (options.audio_enabled) {
@@ -749,10 +761,53 @@ NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
 
   return Snapshot();
 }
-NativeSnapshot MirrorSession::Stop() {
+bool MirrorSession::StartVideoEncoder(const VideoStreamConfig& config,
+                                      const DisplayCapture& capture,
+                                      std::string* error) {
+  if (RequestedEncoderMode() == EncoderMode::kSoftware) {
+    return encoder_.Start(config, error);
+  }
+
+  // Publish the initialized encoder before the worker starts consuming frames.
+  // Keep activation, processing and shutdown in the same COM MTA.
+  encoder_launch_.emplace();
+  std::promise<std::pair<bool, std::string>> startup;
+  auto ready = startup.get_future();
+  encode_thread_ = std::thread(
+      [this, config, adapter = capture.adapter_luid(),
+       launch = encoder_launch_->get_future(), startup = std::move(startup)]() mutable {
+        const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(apartment)) {
+          startup.set_value({false, "CoInitializeEx for H.264 MFT failed with HRESULT " +
+                                        std::to_string(apartment)});
+          return;
+        }
+        std::string reason;
+        const bool started = encoder_.Start(config, &reason, adapter);
+        startup.set_value({started, std::move(reason)});
+        if (started && launch.get()) {
+          EncodeLoop();
+        }
+        encoder_.Stop();
+        CoUninitialize();
+      });
+  auto [started, reason] = ready.get();
+  if (!started) {
+    encode_thread_.join();
+    encoder_launch_.reset();
+    *error = std::move(reason);
+  }
+  return started;
+}
+
+void MirrorSession::ReleaseSessionResources() {
   running_ = false;
   packet_queue_.Close();
   audio_queue_.Close();
+  if (encoder_launch_) {
+    encoder_launch_->set_value(false);
+    encoder_launch_.reset();
+  }
   if (encode_thread_.joinable()) {
     encode_thread_.join();
   }
@@ -778,6 +833,11 @@ NativeSnapshot MirrorSession::Stop() {
   transport_.Close();
   pacing_trace_.Finish(NowUs());
 
+}
+
+NativeSnapshot MirrorSession::Stop() {
+  ReleaseSessionResources();
+
   {
     std::scoped_lock status_lock(status_mutex_);
     first_access_unit_sent_ = false;
@@ -797,12 +857,14 @@ NativeSnapshot MirrorSession::SetPcLocalAudioMuteRequested(bool requested) {
   return Snapshot();
 }
 
-void MirrorSession::EncodeLoop() {
-  try {
-    winrt::init_apartment(winrt::apartment_type::multi_threaded);
-  } catch (...) {
-  }
+void MirrorSession::FailVideoEncoder(const std::string& error,
+                                     const char* user_message) {
+  SetLastEncodeError(error);
+  running_ = false;
+  SetSessionError("ENCODER_NOT_AVAILABLE", user_message, error);
+}
 
+void MirrorSession::EncodeLoop() {
   Nv12Frame frame;
   while (running_) {
     if (IsPaused()) {
@@ -845,13 +907,21 @@ void MirrorSession::EncodeLoop() {
     };
 
     std::string error;
-    if (!capture->CaptureNext(&frame, 500, should_convert, &error)) {
+    const int capture_timeout_ms = encoder_.has_pending_hardware_output() ? 20 : 500;
+    if (!capture->CaptureNext(&frame, capture_timeout_ms, should_convert, &error)) {
       if (!error.empty()) {
         SetLastEncodeError(error);
         SetSessionError("CAPTURE_SOURCE_GONE",
                         "Windows screen capture stopped.",
                         error);
         running_ = false;
+      } else if (encoder_.has_hardware_encoder()) {
+        std::vector<EncodedAccessUnit> output;
+        if (!encoder_.Poll(&output, &error)) {
+          FailVideoEncoder(error);
+        } else {
+          SendEncodedAccessUnits(output, NowUs());
+        }
       }
       continue;
     }
@@ -929,11 +999,7 @@ void MirrorSession::EncodeLoop() {
     bool encoder_backpressure_dropped = false;
     if (!encoder_.Encode(frame, &access_units, &encoder_input_accepted,
                          &encoder_backpressure_dropped, &error)) {
-      SetLastEncodeError(error);
-      SetSessionError("ENCODER_NOT_AVAILABLE",
-                      "The H.264 encoder stopped producing video.",
-                      error);
-      running_ = false;
+      FailVideoEncoder(error);
       break;
     }
     if (encoder_backpressure_dropped) {
@@ -943,6 +1009,9 @@ void MirrorSession::EncodeLoop() {
       {
         std::scoped_lock status_lock(status_mutex_);
         RecordEvent(&encoder_busy_dropped_events_us_, NowUs());
+      }
+      if (encoder_.has_hardware_encoder()) {
+        SendEncodedAccessUnits(access_units, NowUs());
       }
       continue;
     }
@@ -972,100 +1041,103 @@ void MirrorSession::EncodeLoop() {
       }
     }
 
-    for (const auto& access_unit : access_units) {
-      if (access_unit.annex_b.empty()) {
-        continue;
-      }
-      pacing_trace_.Record("encodeOutput", encode_done_us, access_unit.pts_us);
-      if (!codec_config_sent_for_stream_.load()) {
-        if (!access_unit.key_frame) {
-          continue;
-        }
-        const auto parameter_sets = encoder_.parameter_sets();
-        if (!parameter_sets.complete()) {
-          const std::string config_error =
-              "H.264 SPS/PPS were unavailable before the first IDR frame";
-          SetLastEncodeError(config_error);
-          SetSessionError("ENCODER_NOT_AVAILABLE",
-                          "The H.264 encoder did not provide SPS/PPS.",
-                          config_error);
-          running_ = false;
-          break;
-        }
-        if (!SendCodecConfig(parameter_sets)) {
-          running_ = false;
-          break;
-        }
-        codec_config_sent_for_stream_.store(true);
-      }
-
-      const auto sequence = next_sequence_.fetch_add(1);
-      encoded_frames_.fetch_add(1);
-      last_processed_frame_sequence_.store(sequence);
-      {
-        std::scoped_lock status_lock(status_mutex_);
-        RecordEvent(&encoded_events_us_, encode_done_us);
-      }
-      encoded_access_unit_bytes_ += access_unit.annex_b.size();
-      auto packet = BuildAccessUnitPacket(
-          sequence, access_unit.pts_us, access_unit.key_frame,
-          access_unit.annex_b.data(),
-          static_cast<std::uint32_t>(access_unit.annex_b.size()));      {
-        std::scoped_lock status_lock(status_mutex_);
-        if (packet.size() < 4 + 28 ||
-            packet.size() - 4 - 28 != access_unit.annex_b.size()) {
-          ++video_au_size_mismatch_count_;
-        } else {
-          transported_access_unit_bytes_ += packet.size() - 4 - 28;
-        }
-      }
-      bool first_access_unit_sent = false;
-      {
-        std::scoped_lock status_lock(status_mutex_);
-        first_access_unit_sent = first_access_unit_sent_;
-      }
-      if (!first_access_unit_sent) {
-        if (!SendFirstAccessUnit(std::move(packet), access_unit.key_frame,
-                                 encode_done_us, access_unit.pts_us)) {
-          running_ = false;
-          break;
-        }
-        continue;
-      }
-      bool pushed = false;
-      std::size_t queue_depth = 0;
-      const auto dropped = packet_queue_.PushDropOldestWhere(
-          {std::move(packet), true, access_unit.key_frame, sequence,
-           encode_done_us, access_unit.pts_us},
-          [](const QueuedVideoPacket& queued) {
-            return queued.access_unit && !queued.key_frame;
-          },
-          [](const QueuedVideoPacket& incoming) {
-            return incoming.access_unit && !incoming.key_frame;
-          },
-          &pushed, pacing_trace_.enabled() ? &queue_depth : nullptr);
-      if (pacing_trace_.enabled()) {
-        const auto now_us = NowUs();
-        if (pushed) {
-          pacing_trace_.Record("sendQueue", now_us, -1,
-                               static_cast<int>(queue_depth));
-        }
-        const auto lost = dropped + (pushed ? 0 : 1);
-        if (lost != 0 && running_) {
-          pacing_trace_.Record("sendQueueOverflow", now_us, -1, -1, lost);
-        }
-      }
-      if (dropped > 0) {
-        transport_dropped_frames_.fetch_add(dropped);
-        transport_backpressure_dropped_frames_.fetch_add(dropped);
-      }
-      if (!pushed) {
-        transport_dropped_frames_.fetch_add(1);
-        transport_backpressure_dropped_frames_.fetch_add(1);
-      }
-    }
+    SendEncodedAccessUnits(access_units, encode_done_us);
   }
   packet_queue_.Close();
+}
+
+void MirrorSession::SendEncodedAccessUnits(
+    const std::vector<EncodedAccessUnit>& access_units,
+    std::uint64_t encode_done_us) {
+  for (const auto& access_unit : access_units) {
+    if (access_unit.annex_b.empty()) {
+      continue;
+    }
+    pacing_trace_.Record("encodeOutput", encode_done_us, access_unit.pts_us);
+    if (!codec_config_sent_for_stream_.load()) {
+      if (!access_unit.key_frame) {
+        continue;
+      }
+      const auto parameter_sets = encoder_.parameter_sets();
+      if (!parameter_sets.complete()) {
+        const std::string config_error =
+            "H.264 SPS/PPS were unavailable before the first IDR frame";
+        FailVideoEncoder(config_error,
+                         "The H.264 encoder did not provide SPS/PPS.");
+        break;
+      }
+      if (!SendCodecConfig(parameter_sets)) {
+        running_ = false;
+        break;
+      }
+      codec_config_sent_for_stream_.store(true);
+    }
+
+    const auto sequence = next_sequence_.fetch_add(1);
+    encoded_frames_.fetch_add(1);
+    last_processed_frame_sequence_.store(sequence);
+    {
+      std::scoped_lock status_lock(status_mutex_);
+      RecordEvent(&encoded_events_us_, encode_done_us);
+    }
+    encoded_access_unit_bytes_ += access_unit.annex_b.size();
+    auto packet = BuildAccessUnitPacket(
+        sequence, access_unit.pts_us, access_unit.key_frame,
+        access_unit.annex_b.data(),
+        static_cast<std::uint32_t>(access_unit.annex_b.size()));      {
+      std::scoped_lock status_lock(status_mutex_);
+      if (packet.size() < 4 + 28 ||
+          packet.size() - 4 - 28 != access_unit.annex_b.size()) {
+        ++video_au_size_mismatch_count_;
+      } else {
+        transported_access_unit_bytes_ += packet.size() - 4 - 28;
+      }
+    }
+    bool first_access_unit_sent = false;
+    {
+      std::scoped_lock status_lock(status_mutex_);
+      first_access_unit_sent = first_access_unit_sent_;
+    }
+    if (!first_access_unit_sent) {
+      if (!SendFirstAccessUnit(std::move(packet), access_unit.key_frame,
+                               encode_done_us, access_unit.pts_us)) {
+        running_ = false;
+        break;
+      }
+      continue;
+    }
+    bool pushed = false;
+    std::size_t queue_depth = 0;
+    const auto dropped = packet_queue_.PushDropOldestWhere(
+        {std::move(packet), true, access_unit.key_frame, sequence,
+         encode_done_us, access_unit.pts_us},
+        [](const QueuedVideoPacket& queued) {
+          return queued.access_unit && !queued.key_frame;
+        },
+        [](const QueuedVideoPacket& incoming) {
+          return incoming.access_unit && !incoming.key_frame;
+        },
+        &pushed, pacing_trace_.enabled() ? &queue_depth : nullptr);
+    if (pacing_trace_.enabled()) {
+      const auto now_us = NowUs();
+      if (pushed) {
+        pacing_trace_.Record("sendQueue", now_us, -1,
+                             static_cast<int>(queue_depth));
+      }
+      const auto lost = dropped + (pushed ? 0 : 1);
+      if (lost != 0 && running_) {
+        pacing_trace_.Record("sendQueueOverflow", now_us, -1, -1, lost);
+      }
+    }
+    if (dropped > 0) {
+      transport_dropped_frames_.fetch_add(dropped);
+      transport_backpressure_dropped_frames_.fetch_add(dropped);
+    }
+    if (!pushed) {
+      transport_dropped_frames_.fetch_add(1);
+      transport_backpressure_dropped_frames_.fetch_add(1);
+    }
+  }
 }
 
 void MirrorSession::AudioLoop() {
@@ -1681,8 +1753,15 @@ bool MirrorSession::SendFirstAccessUnit(std::vector<std::uint8_t> packet,
 }
 
 NativeSnapshot MirrorSession::Snapshot() {
-  std::scoped_lock status_lock(status_mutex_);
-  return CurrentSnapshotLocked();
+  std::unique_lock status_lock(status_mutex_);
+  auto snapshot = CurrentSnapshotLocked();
+  if (snapshot.error_code == "ENCODER_NOT_AVAILABLE" &&
+      snapshot.selected_encoder_hardware && !running_ &&
+      encode_thread_.joinable()) {
+    status_lock.unlock();
+    ReleaseSessionResources();
+  }
+  return snapshot;
 }
 
 NativeSnapshot MirrorSession::BuildSnapshot(const std::string& state,
@@ -1947,11 +2026,23 @@ snapshot.encoder_input_stride = latest_encoder_input_stride_;
       RollingFps(&stale_video_dropped_events_us_, now_us);
   const auto encoder_diagnostics = encoder_.diagnostics();
   snapshot.selected_encoder_name = encoder_diagnostics.selected_encoder_name;
+  snapshot.requested_encoder_mode = encoder_diagnostics.requested_encoder_mode;
+  snapshot.effective_encoder_mode =
+      snapshot.encoder_ready ? encoder_diagnostics.effective_encoder_mode
+                             : "unavailable";
+  snapshot.encoder_fallback_reason = encoder_diagnostics.encoder_fallback_reason;
+  snapshot.encoder_adapter = encoder_diagnostics.encoder_adapter;
+  snapshot.encoder_clsid = encoder_diagnostics.encoder_clsid;
+  snapshot.verified_encoder_options = encoder_diagnostics.verified_encoder_options;
+  snapshot.hardware_encode_p50_ms = encoder_diagnostics.hardware_encode_p50_ms;
+  snapshot.hardware_encode_p95_ms = encoder_diagnostics.hardware_encode_p95_ms;
+  snapshot.hardware_encode_p99_ms = encoder_diagnostics.hardware_encode_p99_ms;
+  snapshot.hardware_pending_frames = encoder_diagnostics.hardware_pending_frames;
   snapshot.selected_encoder_hardware =
       encoder_diagnostics.selected_encoder_hardware;
   snapshot.encoder_name = encoder_diagnostics.selected_encoder_name;
   snapshot.hardware_encoder_active =
-      encoder_diagnostics.selected_encoder_hardware;
+      snapshot.encoder_ready && encoder_diagnostics.selected_encoder_hardware;
   snapshot.encoder_supports_requested_resolution =
       video_config_.width == requested_video_config_.width &&
       video_config_.height == requested_video_config_.height &&

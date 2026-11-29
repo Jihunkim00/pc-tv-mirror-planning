@@ -154,6 +154,16 @@ struct NativeSnapshot {
   int current_bitrate_kbps = 6000;
   double target_frame_interval_ms = 33.333;
   double stale_video_dropped_fps = 0.0;
+  std::string requested_encoder_mode;
+  std::string effective_encoder_mode;
+  std::string encoder_fallback_reason;
+  std::string encoder_adapter;
+  std::string encoder_clsid;
+  std::string verified_encoder_options;
+  double hardware_encode_p50_ms = 0;
+  double hardware_encode_p95_ms = 0;
+  double hardware_encode_p99_ms = 0;
+  int hardware_pending_frames = 0;
   std::string selected_encoder_name = "unknown";
   bool selected_encoder_hardware = false;
   bool selected_encoder_async = false;

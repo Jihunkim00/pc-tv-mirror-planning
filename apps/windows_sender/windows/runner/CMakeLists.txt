@@ -75,3 +75,17 @@ target_include_directories(endpoint_mute_policy_test PRIVATE ".")
 target_compile_features(latest_frame_handoff_test PRIVATE cxx_std_17)
 target_compile_features(endpoint_mute_policy_test PRIVATE cxx_std_17)
 add_dependencies(${BINARY_NAME} flutter_assemble)
+
+add_executable(h264_encoder_test EXCLUDE_FROM_ALL
+  "native/video/h264_encoder.cpp"
+  "native/video/h264_encoder_test.cpp"
+)
+apply_standard_settings(h264_encoder_test)
+target_compile_definitions(h264_encoder_test PRIVATE NOMINMAX)
+target_include_directories(h264_encoder_test PRIVATE ".")
+target_link_libraries(h264_encoder_test PRIVATE
+  d3d11 dxgi mf mfplat mfuuid wmcodecdspuuid ole32 oleaut32 windowsapp
+)
+set_target_properties(h264_encoder_test PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/native-tests"
+)

@@ -22,7 +22,12 @@ function Convert-SenderDiagnostics {
     $worker = $fields['Worker accepted/processed/replaced/dropped'] -split '\s*/\s*'
     $backpressure = $fields['backpressure/notAccepting'] -split '\s*/\s*'
     $keyframe = $fields['keyframes/sinceLast/lastPtsUs/lastBytes'] -split '\s*/\s*'
+    $encodeLatency = $fields['hardwareEncodeP50/P95/P99Ms'] -split '\s*/\s*'
     $map = [ordered]@{
+        encodeInputFps = if ($encode.Count -eq 2) { $encode[0] } else { $null }
+        hardwareEncodeP50Ms = if ($encodeLatency.Count -eq 3) { $encodeLatency[0] } else { $null }
+        hardwareEncodeP95Ms = if ($encodeLatency.Count -eq 3) { $encodeLatency[1] } else { $null }
+        hardwareEncodeP99Ms = if ($encodeLatency.Count -eq 3) { $encodeLatency[2] } else { $null }
         captureCallbackFps = $fields.captureFpsRecent
         encodeOutputFps = if ($encode.Count -eq 2) { $encode[1] } else { $null }
         sendVideoFps = $fields.sentVideoFps
@@ -55,6 +60,7 @@ function Convert-SenderDiagnostics {
         surfaceReleasedScheduled = if ($released.Count -eq 3) { $released[2] } else { $null }
         renderCallbacks = $fields.onFrameRenderedCallbackCount
         receiverPtsRegressions = $fields.receiverPtsRegressionCount
+        hardwarePendingFrames = $fields.hardwarePendingFrames
     }
     foreach ($key in @($map.Keys)) {
         $value = 0.0
@@ -78,6 +84,12 @@ function Convert-SenderDiagnostics {
         sourceDeviceName = $fields.deviceName
         receiverRenderMode = $fields.receiverRenderMode
         encoder = if ($fields.encoder) { $fields.encoder } else { 'unavailable' }
+        requestedEncoderMode = $fields.requestedEncoderMode
+        effectiveEncoderMode = $fields.effectiveEncoderMode
+        encoderFallbackReason = $fields.encoderFallbackReason
+        encoderAdapter = $fields.encoderAdapter
+        encoderClsid = $fields.encoderClsid
+        encoderVerifiedOptions = $fields.encoderVerifiedOptions
         hardwareEncoderActive = if ($fields.hardwareActive -in 'true','false') { $fields.hardwareActive -eq 'true' } else { 'unavailable' }
         errors = @($fields.lastEncodeError,$fields.lastSendError,$fields.lastSocketError,$fields.errorCode |
             Where-Object { $_ -and $_ -ne 'unavailable' } | Select-Object -Unique)

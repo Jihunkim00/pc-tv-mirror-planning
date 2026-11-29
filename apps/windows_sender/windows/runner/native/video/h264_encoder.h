@@ -9,14 +9,34 @@
 #include <atomic>
 #include <deque>
 #include <mutex>
+#include <optional>
+#include <chrono>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <winrt/base.h>
 
 namespace pctv {
 
+enum class EncoderMode { kSoftware, kAuto, kHardwareRequired };
+EncoderMode ParseEncoderMode(std::wstring_view value);
+EncoderMode RequestedEncoderMode();
+std::vector<std::uint8_t> NormalizeHardwareH264Sample(
+    const std::vector<std::uint8_t>& encoded,
+    std::uint32_t advertised_nal_length_size);
+
 struct H264EncoderDiagnostics {
+  std::string requested_encoder_mode = "software";
+  std::string effective_encoder_mode = "unavailable";
+  std::string encoder_fallback_reason;
+  std::string encoder_adapter;
+  std::string encoder_clsid;
+  std::string verified_encoder_options;
+  double hardware_encode_p50_ms = 0;
+  double hardware_encode_p95_ms = 0;
+  double hardware_encode_p99_ms = 0;
+  int hardware_pending_frames = 0;
   std::string selected_encoder_name = "unknown";
   bool selected_encoder_hardware = false;
   bool selected_encoder_async = false;
@@ -66,6 +86,8 @@ struct H264EncoderDiagnostics {
   std::string unsupported_encoder_options;
 };
 
+class HardwareEncoderEvents;
+
 class H264Encoder {
  public:
   H264Encoder();
@@ -74,7 +96,8 @@ class H264Encoder {
   H264Encoder(const H264Encoder&) = delete;
   H264Encoder& operator=(const H264Encoder&) = delete;
 
-  bool Start(const VideoStreamConfig& config, std::string* error);
+  bool Start(const VideoStreamConfig& config, std::string* error,
+             std::optional<LUID> capture_adapter = std::nullopt);
   bool Start(std::string* error) {
     return Start(VideoStreamConfig{}, error);
   }
@@ -83,20 +106,31 @@ class H264Encoder {
               bool* input_accepted,
               bool* backpressure_dropped,
               std::string* error);
+  bool Poll(std::vector<EncodedAccessUnit>* output, std::string* error);
+  bool has_hardware_encoder() const { return hardware_events_ != nullptr; }
+  bool has_pending_hardware_output() const { return !submitted_.empty(); }
   void RequestKeyFrame();
   void Stop();
   H264ParameterSets parameter_sets() const { return parameter_sets_; }
   H264EncoderDiagnostics diagnostics() const;
 
  private:
-  bool CreateHardwareEncoder(std::string* error);
+  bool CreateHardwareEncoder(std::optional<LUID> capture_adapter,
+                             std::string* error);
+  bool BeginStream(std::string* error);
+  void ReleaseTransform();
+  bool PumpHardwareEvents(std::vector<EncodedAccessUnit>* output,
+                          std::chrono::steady_clock::time_point deadline,
+                          bool wait_for_input, std::string* error);
+  bool ReadHardwareSampleTime(IMFSample* sample, LONGLONG* time,
+                              std::string* error);
   bool CreateSoftwareEncoder(std::string* error);
   bool ConfigureTypes(std::string* error);
   bool ForceNextKeyFrame(std::string* error);
   bool RefreshSequenceHeaderFromCurrentType(bool require_header,
                                             std::string* error);
   bool ReadAvailableOutput(std::vector<EncodedAccessUnit>* output,
-                           std::string* error);
+                           std::string* error, bool single_output = false);
   void RecordProcessInputDuration(std::uint64_t now_us, double value_ms);
   void RecordProcessOutputDuration(std::uint64_t now_us, double value_ms);
   std::vector<std::uint8_t> NormalizeAnnexB(
@@ -104,6 +138,16 @@ class H264Encoder {
 
   bool first_pts_set_ = false;
   winrt::com_ptr<IMFTransform> transform_;
+  winrt::com_ptr<IMFActivate> hardware_activation_;
+  winrt::com_ptr<HardwareEncoderEvents> hardware_events_;
+  DWORD input_stream_id_ = 0;
+  DWORD output_stream_id_ = 0;
+  std::size_t need_input_ = 0;
+  std::deque<std::pair<LONGLONG, std::uint64_t>> submitted_;
+  std::deque<std::pair<std::uint64_t, double>> hardware_encode_samples_;
+  std::optional<LONGLONG> last_hardware_input_time_;
+  std::uint32_t nal_length_size_ = 0;
+  bool hardware_stream_started_ = false;
   VideoStreamConfig config_;
   std::vector<std::uint8_t> sequence_header_;
   H264ParameterSets parameter_sets_;

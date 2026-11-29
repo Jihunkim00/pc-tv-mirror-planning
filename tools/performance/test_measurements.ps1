@@ -21,6 +21,15 @@ cadenceSkippedFrames: 0
 replacedFrames: 9
 decoderOutputReleased total/immediate/scheduled: 4 / 4 / 0
 encoder: Example Encoder
+requestedEncoderMode: auto
+effectiveEncoderMode: hardware
+encoderAdapter: Example Adapter
+encoderClsid: {01234567-89AB-CDEF-0123-456789ABCDEF}
+encoderVerifiedOptions: requested GOP, CBR
+encoderFallbackReason: unavailable
+hardwareActive: true
+hardwarePendingFrames: 0
+hardwareEncodeP50/P95/P99Ms: 2.0 / 3.0 / 5.0
 sessionId: ignored
 '@
 
@@ -32,6 +41,13 @@ if ($sample.metrics.captureCallbackFps -ne 58.5 -or $sample.metrics.captureInter
 }
 if ($sample.metrics.renderCallbackFps -ne 'unavailable' -or $sample.metrics.senderDroppedFramesTotal -ne 0) {
     throw 'An unavailable callback rate must stay unavailable, while a measured zero drop count must stay zero.'
+}
+if ($sample.requestedEncoderMode -ne 'auto' -or $sample.effectiveEncoderMode -ne 'hardware' -or
+    $sample.encoderAdapter -ne 'Example Adapter' -or $sample.hardwareEncoderActive -ne $true -or
+    $sample.counters.hardwarePendingFrames -ne 0 -or $sample.metrics.encodeInputFps -ne 24.0 -or
+    $sample.metrics.hardwareEncodeP50Ms -ne 2.0 -or $sample.metrics.hardwareEncodeP95Ms -ne 3.0 -or
+    $sample.metrics.hardwareEncodeP99Ms -ne 5.0) {
+    throw 'Encoder mode, hardware identity, queue depth, or latency was parsed incorrectly.'
 }
 $malformed = $fixture.Replace('23.7 / 23.6 / 23.5','23.7')
 $partial = Convert-SenderDiagnostics $malformed $start $end 'Cinema1080p24'
