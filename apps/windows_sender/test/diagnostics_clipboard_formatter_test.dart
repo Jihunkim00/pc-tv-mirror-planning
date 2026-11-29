@@ -133,6 +133,7 @@ void main() {
       'receiverSurfaceWidth': 1920,
       'receiverSurfaceHeight': 1080,
       'receiverDecoderFormatChangeCount': 1,
+      'receiverPresentedFpsRecent': 21.5,
     });
     final text = DiagnosticsClipboardFormatter.format(
       snapshot: snapshot,
@@ -159,6 +160,8 @@ void main() {
     expect(text, contains('MFT flags/doesNotAddRef/holdsBuffers:'));
     expect(text, contains('keyframes/sinceLast/lastPtsUs/lastBytes:'));
     expect(text, contains('AU size/fragment/reassembly errors:'));
+    expect(text, contains('codecRenderedFpsRecent: 21.50'));
+    expect(text, contains('receiverPresentedFpsRecent: unavailable'));
     expect(
       text,
       contains('receiver decoder configured/output: 1920x1080 / 1920x1080'),

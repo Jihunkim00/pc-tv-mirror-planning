@@ -84,10 +84,10 @@ class AppLocalizationsKo extends AppLocalizations {
   String get summary => '요약';
 
   @override
-  String get receiveDecodePresent => '수신 / 디코딩 / 표시';
+  String get receiveDecodePresent => '수신 / 디코딩 / Surface 전달';
 
   @override
-  String get presentP95 => '표시 p95';
+  String get presentP95 => 'Surface 전달 p95';
 
   @override
   String get latencyAvgP95 => '지연 평균/p95';

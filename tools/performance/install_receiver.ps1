@@ -5,6 +5,7 @@ param(
     [string]$ProjectRoot,
     [string]$SdkRoot,
     [string]$ApkPath,
+    [ValidatePattern('^[a-f0-9]{32}$')][string]$PacingTraceId,
     [switch]$LaunchOnly,
     [ValidateSet('DPAD_UP','DPAD_DOWN','DPAD_LEFT','DPAD_RIGHT','DPAD_CENTER','ENTER','BACK','MENU','MEDIA_PLAY_PAUSE')]
     [string[]]$RemoteKeys
@@ -29,7 +30,9 @@ $resolved = Invoke-TestAdb $sdk.Adb $Serial @('shell','cmd','package','resolve-a
     'android.intent.action.MAIN','-c','android.intent.category.LEANBACK_LAUNCHER',$project.ApplicationId)
 $component = $resolved.StdOut -split '\r?\n' | Where-Object { $_ -match '^[\w.]+/[\w.]+$' } | Select-Object -Last 1
 if ($component -ne $project.LaunchComponent) { throw "Expected $($project.LaunchComponent), but Android resolved $component." }
-$launch = Invoke-TestAdb $sdk.Adb $Serial @('shell','am','start','-W','-n',$component) -TimeoutSeconds 45
+$launchArguments = @('shell','am','start','-W','-n',$component)
+if ($PacingTraceId) { $launchArguments += @('--es','pc_tv_mirror.pacingTraceId',$PacingTraceId) }
+$launch = Invoke-TestAdb $sdk.Adb $Serial $launchArguments -TimeoutSeconds 45
 if ($launch.StdOut -notmatch '(?m)^Status: ok\s*$') { throw "Android activity did not report a successful launch.`n$($launch.StdOut)" }
 foreach ($key in $RemoteKeys) {
     $null = Invoke-TestAdb $sdk.Adb $Serial @('shell','input','keyevent',"KEYCODE_$key")

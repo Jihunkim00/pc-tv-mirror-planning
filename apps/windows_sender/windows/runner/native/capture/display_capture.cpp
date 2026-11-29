@@ -4,6 +4,8 @@
 
 #include "native/capture/display_capture.h"
 
+#include "native/session/frame_pacing_trace.h"
+
 #include "native/display/display_enumerator.h"
 
 #include <dxgi.h>
@@ -183,7 +185,8 @@ std::uint64_t NowUs() {
 
 }  // namespace
 
-DisplayCapture::DisplayCapture() {
+DisplayCapture::DisplayCapture(FramePacingTrace* pacing_trace)
+    : pacing_trace_(pacing_trace) {
   frame_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
 
@@ -398,6 +401,9 @@ void DisplayCapture::HandleFrameArrived() {
   {
     std::scoped_lock lock(timing_mutex_);
     RecordEvent(&frame_arrived_events_us_, entered_us);
+    if (pacing_trace_) {
+      pacing_trace_->Record("wgcArrival", entered_us);
+    }
     ++callback_enter_count_;
     if (active_before > 0) {
       ++callback_overlap_count_;
@@ -451,6 +457,9 @@ void DisplayCapture::CaptureLoop() {
         const auto now_us = NowUs();
         if (result) {
           RecordTryGetNextFrameSuccess(now_us);
+          if (pacing_trace_) {
+            pacing_trace_->Record("wgcAcquire", now_us);
+          }
         } else {
           RecordTryGetNextFrameNull(now_us);
         }
@@ -471,6 +480,9 @@ void DisplayCapture::CaptureLoop() {
         ++dropped_frames;
       }
       const auto acquired_us = NowUs();
+      if (pacing_trace_ && dropped_frames > 0) {
+        pacing_trace_->Record("wgcReplaced", acquired_us, -1, -1, dropped_frames);
+      }
       RecordDuration(&frame_acquire_samples_, acquired_us,
                      static_cast<double>(acquired_us - acquire_started_us) /
                          1000.0);
@@ -479,6 +491,16 @@ void DisplayCapture::CaptureLoop() {
       Nv12Frame metadata;
       PopulateFrameMetadata(capture_frame, capture_callback_us, dropped_frames,
                             &metadata);
+      if (pacing_trace_ && pacing_trace_->enabled()) {
+        const auto source_us = metadata.capture_system_relative_time_ns / 1000;
+        const auto acquire_age_us = source_us > 0 && source_us <= acquired_us
+                                        ? static_cast<std::int64_t>(acquired_us - source_us)
+                                        : -1;
+        pacing_trace_->Record(
+            "wgcLatest", acquired_us,
+            metadata.source_pts_valid ? static_cast<std::int64_t>(metadata.pts_us) : -1,
+            -1, acquire_age_us);
+      }
 
       FrameAdmissionCallback admission;
       {
@@ -518,12 +540,20 @@ void DisplayCapture::CaptureLoop() {
       std::optional<std::size_t> slot_index;
       {
         std::scoped_lock lock(handoff_mutex_);
+        const bool replaced = handoff_pool_.queue_depth() > 0;
         slot_index = handoff_pool_.ReserveLatest();
         if (!slot_index.has_value()) {
           ++worker_frame_drop_count_;
         }
         worker_frame_replacement_count_ =
             handoff_pool_.replacement_count();
+        if (pacing_trace_ && pacing_trace_->enabled()) {
+          if (replaced) {
+            pacing_trace_->Record("captureHandoffReplacement", NowUs());
+          } else if (!slot_index.has_value()) {
+            pacing_trace_->Record("captureHandoffDrop", NowUs());
+          }
+        }
       }
       if (!slot_index.has_value()) {
         capture_frame.Close();
@@ -732,8 +762,17 @@ void DisplayCapture::ConversionLoop() {
     {
       std::scoped_lock lock(handoff_mutex_);
       handoff_pool_.Release(slot_index);
-      if (ready_frames_.Push(std::move(frame)) > 0) {
+      const auto dropped = ready_frames_.Push(std::move(frame));
+      if (dropped > 0) {
         ++worker_frame_drop_count_;
+      }
+      if (pacing_trace_ && pacing_trace_->enabled()) {
+        pacing_trace_->Record("captureReadyQueue", processing_completed_us, -1,
+                             static_cast<int>(ready_frames_.Size()));
+        if (dropped > 0) {
+          pacing_trace_->Record("captureReadyQueueOverflow",
+                                processing_completed_us, -1, -1, dropped);
+        }
       }
       ++worker_frames_processed_;
     }

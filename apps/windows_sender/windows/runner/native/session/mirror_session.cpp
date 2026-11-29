@@ -489,6 +489,7 @@ MirrorSession::~MirrorSession() { Stop(); }
 NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
   Stop();
   ResetCounters();
+  pacing_trace_.Start(NowUs());
 
   if (options.request_json.empty()) {
     return {"failed",
@@ -630,7 +631,7 @@ NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
   apply_video_config();
 
   std::string error;
-  auto capture = std::make_unique<DisplayCapture>();
+  auto capture = std::make_unique<DisplayCapture>(&pacing_trace_);
   if (!capture->Start(options.source_id, applied_video.width,
                       applied_video.height, &error)) {
     transport_.Close();
@@ -668,7 +669,7 @@ NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
                 signal.detail};
       }
       apply_video_config();
-      capture = std::make_unique<DisplayCapture>();
+      capture = std::make_unique<DisplayCapture>(&pacing_trace_);
       if (!capture->Start(options.source_id, applied_video.width,
                           applied_video.height, &error)) {
         transport_.Close();
@@ -775,6 +776,7 @@ NativeSnapshot MirrorSession::Stop() {
   }
   encoder_.Stop();
   transport_.Close();
+  pacing_trace_.Finish(NowUs());
 
   {
     std::scoped_lock status_lock(status_mutex_);
@@ -832,8 +834,11 @@ void MirrorSession::EncodeLoop() {
       if (!decision.admitted) {
         cadence_skipped_frames_.fetch_add(1);
         RecordEvent(&cadence_dropped_events_us_, capture_us);
+        pacing_trace_.Record("cadenceSkip", capture_us);
         return false;
       }
+      pacing_trace_.Record("captureAdmission", capture_us,
+                           source_pts_valid ? static_cast<std::int64_t>(source_pts_us) : -1);
       RecordEvent(&target_admission_events_us_, capture_us);
       RecordEvent(&admitted_frame_events_us_, capture_us);
       return true;
@@ -851,6 +856,7 @@ void MirrorSession::EncodeLoop() {
       continue;
     }
     captured_frames_.fetch_add(1);
+    pacing_trace_.Record("capture", frame.capture_callback_us, frame.pts_us);
     {
       std::scoped_lock status_lock(status_mutex_);
       RecordEvent(&capture_callback_events_us_, frame.capture_callback_us);
@@ -892,9 +898,12 @@ void MirrorSession::EncodeLoop() {
     }
     if (frame.data.empty()) {
       encoder_input_dropped_frames_.fetch_add(1);
+      pacing_trace_.Record("encoderDrop", NowUs(), frame.pts_us);
       continue;
     }
 
+    pacing_trace_.Record("conversion", frame.converted_us, frame.pts_us, -1,
+                         frame.converted_us - frame.capture_callback_us);
     {
       std::scoped_lock status_lock(status_mutex_);
       RecordEvent(&converted_events_us_, frame.converted_us);
@@ -905,6 +914,7 @@ void MirrorSession::EncodeLoop() {
     }
 
     const auto encode_start_us = NowUs();
+    pacing_trace_.Record("encodeInput", encode_start_us, frame.pts_us);
     {
       std::scoped_lock status_lock(status_mutex_);
       RecordEvent(&encoder_input_events_us_, encode_start_us);
@@ -929,6 +939,7 @@ void MirrorSession::EncodeLoop() {
     if (encoder_backpressure_dropped) {
       encoder_backpressure_dropped_frames_.fetch_add(1);
       encoder_input_dropped_frames_.fetch_add(1);
+      pacing_trace_.Record("encoderDrop", NowUs(), frame.pts_us);
       {
         std::scoped_lock status_lock(status_mutex_);
         RecordEvent(&encoder_busy_dropped_events_us_, NowUs());
@@ -940,6 +951,8 @@ void MirrorSession::EncodeLoop() {
       RecordEvent(&encoder_accepted_events_us_, NowUs());
     }
     const auto encode_done_us = NowUs();
+    pacing_trace_.Record("encodeCall", encode_done_us, -1, -1,
+                         encode_done_us - encode_start_us);
     {
       std::scoped_lock status_lock(status_mutex_);
       RecordSample(&encode_duration_samples_, encode_done_us,
@@ -963,6 +976,7 @@ void MirrorSession::EncodeLoop() {
       if (access_unit.annex_b.empty()) {
         continue;
       }
+      pacing_trace_.Record("encodeOutput", encode_done_us, access_unit.pts_us);
       if (!codec_config_sent_for_stream_.load()) {
         if (!access_unit.key_frame) {
           continue;
@@ -1012,23 +1026,35 @@ void MirrorSession::EncodeLoop() {
       }
       if (!first_access_unit_sent) {
         if (!SendFirstAccessUnit(std::move(packet), access_unit.key_frame,
-                                 encode_done_us)) {
+                                 encode_done_us, access_unit.pts_us)) {
           running_ = false;
           break;
         }
         continue;
       }
       bool pushed = false;
+      std::size_t queue_depth = 0;
       const auto dropped = packet_queue_.PushDropOldestWhere(
           {std::move(packet), true, access_unit.key_frame, sequence,
-           encode_done_us},
+           encode_done_us, access_unit.pts_us},
           [](const QueuedVideoPacket& queued) {
             return queued.access_unit && !queued.key_frame;
           },
           [](const QueuedVideoPacket& incoming) {
             return incoming.access_unit && !incoming.key_frame;
           },
-          &pushed);
+          &pushed, pacing_trace_.enabled() ? &queue_depth : nullptr);
+      if (pacing_trace_.enabled()) {
+        const auto now_us = NowUs();
+        if (pushed) {
+          pacing_trace_.Record("sendQueue", now_us, -1,
+                               static_cast<int>(queue_depth));
+        }
+        const auto lost = dropped + (pushed ? 0 : 1);
+        if (lost != 0 && running_) {
+          pacing_trace_.Record("sendQueueOverflow", now_us, -1, -1, lost);
+        }
+      }
       if (dropped > 0) {
         transport_dropped_frames_.fetch_add(dropped);
         transport_backpressure_dropped_frames_.fetch_add(dropped);
@@ -1327,6 +1353,7 @@ void MirrorSession::SendLoop() {
       transport_dropped_frames_.fetch_add(1);
       transport_backpressure_dropped_frames_.fetch_add(1);
       stale_video_dropped_frames_.fetch_add(1);
+      pacing_trace_.Record("staleSendDrop", send_start_us, video_packet.pts_us);
       {
         std::scoped_lock status_lock(status_mutex_);
         RecordEvent(&stale_video_dropped_events_us_, send_start_us);
@@ -1353,6 +1380,12 @@ void MirrorSession::SendLoop() {
       break;
     }
     const auto send_done_us = NowUs();
+    if (have_video && video_packet.access_unit) {
+      pacing_trace_.Record("send", send_done_us, video_packet.pts_us, -1,
+                           send_start_us - queued_us);
+      pacing_trace_.Record("videoSocketWrite", send_done_us, -1, -1,
+                           result.duration_us);
+    }
     packets_sent_.fetch_add(1);
     const auto packet_size =
         have_video ? video_packet.bytes.size() : audio_packet.bytes.size();
@@ -1602,7 +1635,8 @@ bool MirrorSession::SendCodecConfig(const H264ParameterSets& parameter_sets) {
 
 bool MirrorSession::SendFirstAccessUnit(std::vector<std::uint8_t> packet,
                                         bool key_frame,
-                                        std::uint64_t encoded_done_us) {
+                                        std::uint64_t encoded_done_us,
+                                        std::uint64_t pts_us) {
   TransportResult result;
   {
     std::scoped_lock send_lock(transport_send_mutex_);
@@ -1621,6 +1655,9 @@ bool MirrorSession::SendFirstAccessUnit(std::vector<std::uint8_t> packet,
   bytes_sent_.fetch_add(static_cast<std::uint64_t>(packet.size()));
   send_completed_bytes_.fetch_add(static_cast<std::uint64_t>(packet.size()));
   const auto send_done_us = NowUs();
+  pacing_trace_.Record("send", send_done_us, pts_us);
+  pacing_trace_.Record("videoSocketWrite", send_done_us, -1, -1,
+                       result.duration_us);
   {
     std::scoped_lock status_lock(status_mutex_);
     RecordEvent(&sent_access_unit_events_us_, send_done_us);

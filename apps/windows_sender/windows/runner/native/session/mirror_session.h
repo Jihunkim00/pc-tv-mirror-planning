@@ -7,6 +7,7 @@
 #include "native/audio/wasapi_local_monitor_renderer.h"
 #include "native/capture/display_capture.h"
 #include "native/session/cadence_limiter.h"
+#include "native/session/frame_pacing_trace.h"
 #include "native/session/session_types.h"
 #include "native/transport/bounded_queue.h"
 #include "native/transport/video_transport.h"
@@ -39,6 +40,7 @@ class MirrorSession {
     bool key_frame = false;
     std::uint64_t sequence = 0;
     std::uint64_t encoded_done_us = 0;
+    std::uint64_t pts_us = 0;
   };
 
   struct QueuedAudioPacket {
@@ -67,7 +69,8 @@ class MirrorSession {
   bool SendCodecConfig(const H264ParameterSets& parameter_sets);
   bool SendFirstAccessUnit(std::vector<std::uint8_t> packet,
                            bool key_frame,
-                           std::uint64_t encoded_done_us);
+                           std::uint64_t encoded_done_us,
+                           std::uint64_t pts_us);
   NativeSnapshot BuildSnapshot(const std::string& state,
                                const std::string& user_message);
   NativeSnapshot CurrentSnapshotLocked();
@@ -87,6 +90,7 @@ class MirrorSession {
   std::string last_source_id_;
   BoundedQueue<QueuedVideoPacket> packet_queue_{2};
   BoundedQueue<QueuedAudioPacket> audio_queue_{8};
+  FramePacingTrace pacing_trace_;
   std::unique_ptr<DisplayCapture> capture_;
   H264Encoder encoder_;
   VideoTransportClient transport_;

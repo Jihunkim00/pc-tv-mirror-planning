@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([string]$ProjectRoot, [string]$ExecutablePath, [string]$SettingsDirectory, [ValidateRange(1,90)][int]$WindowTimeoutSeconds = 20)
+param([string]$ProjectRoot, [string]$ExecutablePath, [string]$SettingsDirectory, [string]$PacingTracePath,
+    [ValidateRange(1,90)][int]$WindowTimeoutSeconds = 20)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/local_test.ps1"
 if (!$ProjectRoot) { $ProjectRoot = $LocalProjectRoot }
@@ -19,18 +20,24 @@ $name = [IO.Path]::GetFileNameWithoutExtension($exe)
 $existing = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
 if ($existing.Count -gt 1) { throw "Multiple Sender instances use $exe. Close the extra instances using the desktop." }
 $reused = $existing.Count -eq 1
+if ($reused -and $PacingTracePath) { throw 'Close the existing Sender before starting a pacing trace.' }
 $process = if ($reused) { $existing[0] } else {
     if ($CommandJournal) {
         $entry = @{ command = (ConvertTo-NativeArgument $exe); workingDirectory = (Split-Path $exe); startedUtc = [DateTime]::UtcNow.ToString('o') }
         ConvertTo-Json $entry -Compress | Add-Content -LiteralPath $CommandJournal -Encoding UTF8
     }
     $originalAppData = $env:APPDATA
+    $originalPacingPath = $env:PCTV_MIRROR_PACING_TRACE
     try {
         if ($SettingsDirectory) {
             $env:APPDATA = (New-Item -ItemType Directory -Path $SettingsDirectory -Force).FullName
         }
+        $env:PCTV_MIRROR_PACING_TRACE = $PacingTracePath
         Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
-    } finally { $env:APPDATA = $originalAppData }
+    } finally {
+        $env:APPDATA = $originalAppData
+        $env:PCTV_MIRROR_PACING_TRACE = $originalPacingPath
+    }
 }
 $deadline = [DateTime]::UtcNow.AddSeconds($WindowTimeoutSeconds)
 do {

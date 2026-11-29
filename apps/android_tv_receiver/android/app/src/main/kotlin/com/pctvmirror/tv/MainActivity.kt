@@ -60,6 +60,11 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        receiverServer.pacingTrace.configure {
+            val traceId = intent?.getStringExtra("pc_tv_mirror.pacingTraceId")
+            traceId?.takeIf { it.matches(Regex("[a-f0-9]{32}")) }
+                ?.let { externalCacheDir?.resolve("pacing-$it.csv") }
+        }
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -235,7 +240,8 @@ private class StageOneReceiverServer(
     }
 
     private val audioDecoder = StageThreeAudioDecoder()
-    private val decoder = StageOneVideoDecoder(audioDecoder)
+    val pacingTrace = FramePacingTrace()
+    private val decoder = StageOneVideoDecoder(audioDecoder, pacingTrace)
     private val h264DecoderAvailable: Boolean
         get() = h264DecoderCapability.decoderAvailable
 
@@ -525,11 +531,13 @@ private class StageOneReceiverServer(
                 ),
             )
             playbackState = "waitingForKeyFrame"
+            pacingTrace.start(elapsedRealtimeUs())
             startStatsThread(socket)
             try {
                 readVideoPackets(input)
             } finally {
                 stopStatsThread()
+                pacingTrace.finish(elapsedRealtimeUs())
             }
         }
     }
@@ -651,6 +659,7 @@ private class StageOneReceiverServer(
     }
     private fun readVideoPackets(input: InputStream) {
         while (running) {
+            val readStartedUs = if (pacingTrace.enabled) elapsedRealtimeUs() else -1
             val message = try {
                 readWireMessage(input) ?: break
             } catch (_: EOFException) {
@@ -667,6 +676,13 @@ private class StageOneReceiverServer(
                 continue
             }
             val packet = (message as WireMessage.Packet).packet
+            if (readStartedUs >= 0 && packet.type == VideoPacketType.ACCESS_UNIT) {
+                val readCompletedUs = elapsedRealtimeUs()
+                pacingTrace.record(
+                    "receive", readCompletedUs, packet.ptsUs,
+                    value = readCompletedUs - readStartedUs,
+                )
+            }
             bytesReceived.addAndGet(packet.wireLength.toLong())
 
             when (packet.type) {
@@ -701,12 +717,13 @@ private class StageOneReceiverServer(
                             "Received key access unit ${packet.sequenceNumber}",
                         )
                     }
+                    val arrivalUs = elapsedRealtimeUs()
                     val queued = decoder.queueAccessUnit(
                         packet.payload,
                         packet.ptsUs,
                         packet.sequenceNumber,
                         packet.isKeyFrame,
-                        elapsedRealtimeUs(),
+                        arrivalUs,
                     )
                     if (!queued) {
                         Log.w("PC_TV_MIRROR", "Dropped access unit ${packet.sequenceNumber}")
@@ -989,7 +1006,6 @@ private class StageOneReceiverServer(
             "p95RenderScheduleDelayMs" to decoderSnapshot.p95RenderScheduleDelayMs,
             "playoutDelayMs" to decoderSnapshot.playoutDelayMs,
             "pacingResyncCount" to decoderSnapshot.pacingResyncCount,
-            "actualPresentedFps" to decoderSnapshot.codecRenderedFpsRecent,
             "avSyncOffsetMs" to decoderSnapshot.avSyncOffsetMs,
             "avSyncAverageMs" to decoderSnapshot.avSyncAverageMs,
             "avSyncP95Ms" to decoderSnapshot.avSyncP95Ms,
@@ -2101,6 +2117,7 @@ private class StageThreeAudioDecoder : AudioPlaybackClock {
 
 private class StageOneVideoDecoder(
     private val audioClock: AudioPlaybackClock,
+    private val pacingTrace: FramePacingTrace,
 ) {
     private val lock = java.lang.Object()
     private var surface: Surface? = null
@@ -2505,8 +2522,16 @@ private class StageOneVideoDecoder(
     private fun registerCodecRenderListenerLocked(activeCodec: MediaCodec) {
         try {
             activeCodec.setOnFrameRenderedListener(
-                MediaCodec.OnFrameRenderedListener { _, _, nanoTime ->
+                MediaCodec.OnFrameRenderedListener { renderedCodec, ptsUs, nanoTime ->
+                    val observedUs = if (pacingTrace.enabled) elapsedRealtimeUs() else -1
+                    val delayUs = if (observedUs >= 0) (System.nanoTime() - nanoTime) / 1_000L else -1
                     synchronized(lock) {
+                        if (observedUs >= 0 && renderedCodec === codec) {
+                            pacingTrace.record("renderCallback", observedUs, ptsUs, value = delayUs)
+                            if (delayUs >= 0 && delayUs <= observedUs) {
+                                pacingTrace.record("codecRenderTime", observedUs - delayUs, ptsUs)
+                            }
+                        }
                         val previousNs = lastCodecRenderNs
                         if (previousNs != null && nanoTime > previousNs) {
                             val intervalMs = (nanoTime - previousNs) / 1_000_000.0
@@ -2526,6 +2551,9 @@ private class StageOneVideoDecoder(
                 },
                 null,
             )
+            if (pacingTrace.enabled) {
+                pacingTrace.record("codecCallbackRegistered", elapsedRealtimeUs())
+            }
         } catch (error: Exception) {
             lastDecoderError = "Codec render callback unavailable: ${error.message ?: "unknown"}"
         }
@@ -2684,20 +2712,27 @@ private class StageOneVideoDecoder(
         arrivalUs: Long,
     ): Boolean {
         return synchronized(lock) {
+            if (pacingTrace.enabled) {
+                val lockAcquiredUs = elapsedRealtimeUs()
+                pacingTrace.record("decodeQueueLock", lockAcquiredUs, value = lockAcquiredUs - arrivalUs)
+            }
             receivedAccessUnitCounter.record(arrivalUs)
             recordFrameSequenceLocked(sequenceNumber)
             if (paused) {
                 droppedFrames += 1
+                pacingTrace.record("receiverDrop", arrivalUs, ptsUs)
                 return@synchronized false
             }
             if (needsKeyFrame && !keyFrame) {
                 droppedFrames += 1
+                pacingTrace.record("receiverDrop", arrivalUs, ptsUs)
                 lastDecoderError = "Waiting for an IDR frame after decoder configuration."
                 return@synchronized false
             }
 
             if (codec == null) {
                 droppedFrames += 1
+                pacingTrace.record("receiverDrop", arrivalUs, ptsUs)
                 lastDecoderError = "MediaCodec is not configured for access units yet."
                 return@synchronized false
             }
@@ -2732,6 +2767,8 @@ private class StageOneVideoDecoder(
             }
             while (accessUnitQueue.size >= MAX_ACCESS_UNIT_QUEUE_DEPTH) {
                 accessUnitQueue.recordOverflow()
+                pacingTrace.record("decodeQueueOverflow", arrivalUs, queueDepth = accessUnitQueue.size)
+                pacingTrace.record("receiverDrop", arrivalUs)
                 lastQueueOverflowReason = "Receiver access-unit queue reached capacity."
                 val dropIndex = accessUnitQueue.indexOfFirst { !it.keyFrame }
                 if (dropIndex < 0) {
@@ -2760,11 +2797,13 @@ private class StageOneVideoDecoder(
             )
             if (!queued) {
                 droppedFrames += 1
+                pacingTrace.record("receiverDrop", arrivalUs, ptsUs)
                 lastQueueOverflowReason = "Receiver access-unit queue rejected an access unit."
                 lastDecoderError = lastQueueOverflowReason
                 return@synchronized false
             }
             receiverQueueDepth = accessUnitQueue.size
+            pacingTrace.record("decodeQueue", arrivalUs, ptsUs, queueDepth = receiverQueueDepth)
             maxReceiverQueueDepth = maxOf(maxReceiverQueueDepth, accessUnitQueue.maxObservedDepth)
             lock.notifyAll()
             lastDecoderError = null
@@ -2867,6 +2906,7 @@ private class StageOneVideoDecoder(
                 accessUnitQueue.removeFirst()
                 receiverQueueDepth = accessUnitQueue.size
                 droppedFrames += 1
+                pacingTrace.record("receiverDrop", elapsedRealtimeUs(), unit.ptsUs)
                 staleAccessUnitsDropped += 1
                 lastDecoderError = "Dropped queued non-key access unit while waiting for IDR."
                 continue
@@ -2907,6 +2947,10 @@ private class StageOneVideoDecoder(
                 receiverQueueDepth = accessUnitQueue.size
                 decoderInputFrames += 1
                 decoderInputCounter.record(decoderInputUs)
+                pacingTrace.record(
+                    "decodeInput", decoderInputUs, unit.ptsUs,
+                    value = decoderInputUs - unit.arrivalUs,
+                )
                 recordDecoderInputLocked(unit.ptsUs, unit.arrivalUs, decoderInputUs)
                 budget.recordInputQueued()
                 inputsQueued += 1
@@ -2917,12 +2961,14 @@ private class StageOneVideoDecoder(
                 lastDecoderError = null
             } catch (error: MediaCodec.CodecException) {
                 droppedFrames += 1
+                pacingTrace.record("receiverDrop", elapsedRealtimeUs(), unit.ptsUs)
                 recordDecoderErrorLocked(describeCodecException(error))
                 releaseCodecLocked("MediaCodec CodecException while queueing input")
                 needsKeyFrame = true
                 break
             } catch (error: Exception) {
                 droppedFrames += 1
+                pacingTrace.record("receiverDrop", elapsedRealtimeUs(), unit.ptsUs)
                 recordDecoderErrorLocked(error.message ?: "MediaCodec input failed.")
                 releaseCodecLocked("MediaCodec exception while queueing input")
                 needsKeyFrame = true
@@ -2943,6 +2989,7 @@ private class StageOneVideoDecoder(
                 accessUnitQueue.removeAt(index)
                 staleAccessUnitsDropped += 1
                 droppedFrames += 1
+                pacingTrace.record("receiverDrop", nowUs, queued.ptsUs)
             } else {
                 index += 1
             }
@@ -3098,6 +3145,10 @@ private class StageOneVideoDecoder(
                         (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                     decoderOutputFrames += 1
                     decoderOutputCounter.record(dequeueUs)
+                    pacingTrace.record(
+                        "decodeOutput", dequeueUs,
+                        ptsUs = if (render) bufferInfo.presentationTimeUs else -1,
+                    )
                     if (render) {
                         val released = releaseOutputBufferImmediatelyLocked(activeCodec, outputIndex)
                         if (released) {
@@ -3110,6 +3161,10 @@ private class StageOneVideoDecoder(
                                     "First output buffer released to Surface ptsUs=${bufferInfo.presentationTimeUs} size=${bufferInfo.size} output=${outputWidth}x$outputHeight",
                                 )
                             }
+                        } else {
+                            pacingTrace.record(
+                                "surfaceReleaseFailure", elapsedRealtimeUs(), bufferInfo.presentationTimeUs,
+                            )
                         }
                     } else {
                         try {
@@ -3143,8 +3198,13 @@ private class StageOneVideoDecoder(
         activeCodec: MediaCodec,
         outputIndex: Int,
     ): Boolean {
+        val startedUs = if (pacingTrace.enabled) elapsedRealtimeUs() else -1
         return try {
             activeCodec.releaseOutputBuffer(outputIndex, true)
+            if (startedUs >= 0) {
+                val finishedUs = elapsedRealtimeUs()
+                pacingTrace.record("releaseCall", finishedUs, value = finishedUs - startedUs)
+            }
             recordDecoderOutputReleaseLocked()
             rendererMode = "immediate"
             immediateRenderFrames += 1
@@ -3190,6 +3250,10 @@ private class StageOneVideoDecoder(
         val outputUs = elapsedRealtimeUs()
         val decoderInputUs = decoderInputUsByPtsUs.remove(ptsUs)
         val arrivalUs = arrivalUsByPtsUs.remove(ptsUs)
+        pacingTrace.record(
+            "surfaceRelease", outputUs, ptsUs,
+            value = if (decoderInputUs != null) outputUs - decoderInputUs else -1,
+        )
         if (decoderInputUs != null) {
             decoderInputToOutputMs = usToMs(outputUs - decoderInputUs)
         }

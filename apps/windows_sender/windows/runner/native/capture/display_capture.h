@@ -86,6 +86,8 @@ struct CapturePipelineTimingSnapshot {
   std::string measured_delivery_bottleneck = "unknown";
 };
 
+class FramePacingTrace;
+
 class DisplayCapture {
  public:
   using FrameAdmissionCallback =
@@ -93,7 +95,7 @@ class DisplayCapture {
                          std::uint64_t source_pts_us,
                          bool source_pts_valid)>;
 
-  DisplayCapture();
+  explicit DisplayCapture(FramePacingTrace* pacing_trace = nullptr);
   ~DisplayCapture();
 
   DisplayCapture(const DisplayCapture&) = delete;
@@ -113,6 +115,7 @@ class DisplayCapture {
   void Stop();
 
  private:
+  FramePacingTrace* const pacing_trace_;
   static constexpr std::size_t kHandoffSlotCount = 3;
   static constexpr std::size_t kReadyFrameCapacity = 2;
 

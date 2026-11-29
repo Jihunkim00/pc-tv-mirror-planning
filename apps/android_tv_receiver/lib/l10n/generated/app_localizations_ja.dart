@@ -84,10 +84,10 @@ class AppLocalizationsJa extends AppLocalizations {
   String get summary => '概要';
 
   @override
-  String get receiveDecodePresent => '受信 / デコード / 表示';
+  String get receiveDecodePresent => '受信 / デコード / Surface 出力';
 
   @override
-  String get presentP95 => '表示 p95';
+  String get presentP95 => 'Surface 出力 p95';
 
   @override
   String get latencyAvgP95 => '遅延 平均/p95';

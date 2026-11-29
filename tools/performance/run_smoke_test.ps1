@@ -11,6 +11,7 @@ param(
     [ValidateRange(5,600)][int]$DurationSeconds = 30,
     [ValidateRange(0,300)][int]$WarmupSeconds = 0,
     [switch]$BoundaryDiagnostics,
+    [switch]$FramePacingTrace,
     [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$SourceCommit,
     [ValidateRange(30,3600)][int]$BuildTimeoutSeconds = 900,
     [ValidateRange(0,16)][int]$PatternScreenIndex = 0,
@@ -26,6 +27,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/local_test.ps1"
+. "$PSScriptRoot/pacing_trace.ps1"
 if (!$ProjectRoot) { $ProjectRoot = $LocalProjectRoot }
 $directory = New-TestArtifactDirectory
 $CommandJournal = Join-Path $directory 'commands.jsonl'
@@ -42,11 +44,15 @@ $forwardPort = $null
 $logStart = $null
 $receiverPid = $null
 $failure = $null
+$pacingTraceId = if ($FramePacingTrace) { [guid]::NewGuid().ToString('N') }
+$senderTrace = Join-Path $directory 'sender-pacing.csv'
+$receiverTrace = Join-Path $directory 'receiver-pacing.csv'
 try {
     $project = Get-TestProject $ProjectRoot
     if ($BoundaryDiagnostics -and (!$ReadSenderClipboard -and !$SenderDiagnosticsFile -or $DurationSeconds -lt 10)) {
         throw 'Boundary diagnostics require a diagnostics source and at least 10 seconds of measurement.'
     }
+    if ($FramePacingTrace -and $Mode -ne 'Performance') { throw 'A pacing trace requires Performance mode.' }
     if ($SourceCommit -and (Test-Path -LiteralPath (Join-Path $project.Root '.git'))) {
         $head = Invoke-TestTool -File (Resolve-TestTool git) -Arguments @('rev-parse','HEAD') -WorkingDirectory $project.Root
         if ($head.StdOut -ne $SourceCommit) { throw "Project HEAD $($head.StdOut) differs from SourceCommit $SourceCommit." }
@@ -75,10 +81,12 @@ try {
     $receiverOptions = @{ ProjectRoot = $project.Root; Serial = $serial; AvdName = $AvdName
         SdkRoot = $sdk.Root; ApkPath = $build.ReceiverApk }
     if ($RemoteKeys) { $receiverOptions.RemoteKeys = $RemoteKeys }
+    if ($FramePacingTrace) { $receiverOptions.PacingTraceId = $pacingTraceId }
     $result.receiver = & "$PSScriptRoot/install_receiver.ps1" @receiverOptions
     $receiverPid = Get-ReceiverPid $sdk.Adb $serial $project.ApplicationId
     $senderOptions = @{ ProjectRoot = $project.Root; ExecutablePath = $build.SenderExe
         SettingsDirectory = (Join-Path $directory 'sender-settings') }
+    if ($FramePacingTrace) { $senderOptions.PacingTracePath = $senderTrace }
     $sender = & "$PSScriptRoot/start_sender.ps1" @senderOptions
     $result.sender = [ordered]@{ pid = $sender.ProcessId; executable = $sender.Executable; reused = $sender.Reused }
     if ($Mode -eq 'Launch') {
@@ -147,7 +155,8 @@ try {
             $measureOptions = @{ Adb = $sdk.Adb; Serial = $serial; ReceiverPid = $receiverPid; Sender = $sender.Process
                 Profile = $Profile; OutputDirectory = $directory; DurationSeconds = $DurationSeconds
                 WarmupSeconds = $WarmupSeconds; BoundaryDiagnostics = $BoundaryDiagnostics; SourceCommit = $SourceCommit
-                ReadSenderClipboard = $ReadSenderClipboard; SenderDiagnosticsFile = $SenderDiagnosticsFile; StreamLogStart = $streamStart }
+                ReadSenderClipboard = $ReadSenderClipboard; SenderDiagnosticsFile = $SenderDiagnosticsFile; StreamLogStart = $streamStart
+                FramePacingTrace = $FramePacingTrace }
             $result.performance = & "$PSScriptRoot/run_performance_test.ps1" @measureOptions
             $result.status = if ($result.performance.senderSnapshot) { 'performance_snapshot_collected' } else { 'performance_video_counters_unavailable' }
         }
@@ -180,6 +189,37 @@ try {
     if ($forwardPort) {
         try { $null = Invoke-TestAdb $sdk.Adb $device.Serial @('forward','--remove',"tcp:$forwardPort") }
         catch { $result.issues += $_.Exception.Message }
+    }
+    if ($FramePacingTrace -and $result.performance) {
+        try {
+            $boundaries = $result.performance.pacingBoundaries
+            $target = $result.performance.videoMetrics.targetFrameIntervalMs
+            $targetMs = if ($target -is [double] -and $target -gt 0) {
+                1000 / [math]::Round(1000 / $target)
+            } else { 0 }
+            $guestPath = "/sdcard/Android/data/$($project.ApplicationId)/cache/pacing-$pacingTraceId.csv"
+            $traceDeadline = [DateTime]::UtcNow.AddSeconds(20)
+            do {
+                $tail = Invoke-TestAdb $sdk.Adb $device.Serial @('shell','tail','-n','1',$guestPath) -AllowFailure -TimeoutSeconds 5
+                if ($tail.ExitCode -eq 0 -and $tail.StdOut -match '^traceEnd,') {
+                    $null = Invoke-TestAdb $sdk.Adb $device.Serial @('pull',$guestPath,$receiverTrace)
+                    break
+                }
+                Start-Sleep -Milliseconds 500
+            } while ([DateTime]::UtcNow -lt $traceDeadline)
+            $pacing = [ordered]@{
+                targetIntervalMs = if ($targetMs -gt 0) { $targetMs } else { 'unavailable' }
+                sender = Measure-PacingTrace $senderTrace $boundaries.start.senderUs $boundaries.end.senderUs $targetMs Sender
+                receiver = Measure-PacingTrace $receiverTrace $boundaries.start.receiverUs $boundaries.end.receiverUs $targetMs Receiver
+            }
+            Write-TestJson $pacing (Join-Path $directory 'frame-pacing.json')
+            $result.framePacing = $pacing
+            foreach ($side in 'sender','receiver') {
+                if ($pacing[$side].status -ne 'available') {
+                    $result.issues += "Frame pacing trace (${side}): $($pacing[$side].reason)"
+                }
+            }
+        } catch { $result.issues += "Frame pacing diagnostics: $($_.Exception.Message)" }
     }
     $result.endedUtc = [DateTime]::UtcNow.ToString('o')
     Write-TestJson $result (Join-Path $directory 'result.json')

@@ -37,7 +37,8 @@ class BoundedQueue {
   std::size_t PushDropOldestWhere(T value,
                                   ShouldDropOld should_drop_old,
                                   ShouldDropIncoming should_drop_incoming,
-                                  bool* pushed) {
+                                  bool* pushed,
+                                  std::size_t* depth_after_push = nullptr) {
     std::size_t dropped = 0;
     {
       std::scoped_lock lock(mutex_);
@@ -59,6 +60,9 @@ class BoundedQueue {
         ++dropped;
       }
       items_.push_back(std::move(value));
+      if (depth_after_push != nullptr) {
+        *depth_after_push = items_.size();
+      }
       *pushed = true;
     }
     available_.notify_one();

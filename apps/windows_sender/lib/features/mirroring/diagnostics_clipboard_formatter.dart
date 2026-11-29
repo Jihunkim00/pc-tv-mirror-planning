@@ -143,7 +143,7 @@ final class DiagnosticsClipboardFormatter {
       'receiver decoder crop L/T/R/B: ${s == null ? 'unavailable' : '${s.receiverDecoderCropLeft}/${s.receiverDecoderCropTop}/${s.receiverDecoderCropRight}/${s.receiverDecoderCropBottom}'}',
       'receiver surface/outputFormatChanges: ${s == null ? 'unavailable' : '${s.receiverSurfaceWidth}x${s.receiverSurfaceHeight} / ${s.receiverDecoderFormatChangeCount}'}',
       'codecRenderedFpsRecent: $receiverFps',
-      'receiverPresentedFpsRecent: $receiverFps',
+      'receiverPresentedFpsRecent: unavailable',
       'physicalDisplayMode: unavailable',
       'surfaceRequestedRateFps: unavailable',
       'frameRateModeMatch: unavailable',
@@ -181,7 +181,7 @@ final class DiagnosticsClipboardFormatter {
       'lastSendError: ${value(s?.lastSendError)}',
       'developerMessage: ${value(s?.developerMessage)}',
       'errorCode: ${value(s?.errorCode?.wireName)}',
-      'receiverMetricsSource: VIDEO_STATS codecRenderedFpsRecent forwarded; other receiver-only metrics unavailable',
+      'receiverMetricsSource: VIDEO_STATS MediaCodec render callbacks and decoder counters',
     ].join('\n');
   }
 }

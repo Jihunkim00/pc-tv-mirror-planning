@@ -34,6 +34,18 @@ Use the same release artifacts, surface, display, and pattern for each trial. Th
 
 `-SourceCommit` records the full commit SHA in the result and performance files. A Git checkout is checked against its HEAD. When using an archive with `-SkipBuild`, record the archive revision and keep the hashes of the exact APK, Sender executable, and Flutter AOT bundle used across the trials.
 
+### Frame pacing traces
+
+Add `-FramePacingTrace` to a Performance run built with PR16 or later. The harness saves `sender-pacing.csv`, `receiver-pacing.csv`, and `frame-pacing.json` after the session ends. Add `-ReadSenderClipboard -BoundaryDiagnostics` to obtain the applied profile and its long-gap thresholds. The Sender holds up to 98,304 events and the Receiver holds up to 65,536 events in memory for the opt-in session. Each app writes once on disconnect. The trace is unavailable if it fills or does not cover both measurement boundaries.
+
+The boundary samples use Windows QPC and Android boot time. The reported ADB round trip and Android's 10 ms uptime resolution bound how precisely the windows can be aligned. FPS is the count divided by the duration on that device. Interval statistics use consecutive events inside the window. P50, P95, and P99 use nearest rank. Queue depth is sampled at enqueue. The Sender counts WGC coalescing before the limiter, intentional cadence skips, and downstream loss separately.
+
+The Receiver reports Surface releases, codec render timestamps derived from callback data, and callback dispatch as distinct series. It also matches release PTS to any callback observed by trace end. Neither a missing callback nor the release count establishes physical display output. Latency in the trace is local to each app. A hardware display needs a separate presentation measurement.
+
+Receiver arrival is observed when the app finishes reading and parsing a complete video message. The read duration includes socket wait and packet parsing. Decoder queue lock wait and the immediate Surface release call have separate local timings.
+
+On compatible emulator versions, the harness also saves the recent video layer history reported by SurfaceFlinger. The compositor sample covers the available history at measurement end, which is typically a few seconds. The full-run rate remains available from the Surface release and callback traces.
+
 ### Network path
 
 The implemented Sender takes a manually entered IPv4 address and port. The Receiver binds TCP on all interfaces and shows the guest IPv4 address. The current control messages, video and audio packets, and receiver feedback share that TCP connection. The mDNS service in the protocol design document is absent from the implemented path.

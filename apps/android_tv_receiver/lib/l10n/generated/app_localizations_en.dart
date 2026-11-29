@@ -85,10 +85,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get summary => 'Summary';
 
   @override
-  String get receiveDecodePresent => 'Receive / Decode / Present';
+  String get receiveDecodePresent => 'Receive / Decode / Surface release';
 
   @override
-  String get presentP95 => 'Present p95';
+  String get presentP95 => 'Surface release p95';
 
   @override
   String get latencyAvgP95 => 'Latency avg/p95';

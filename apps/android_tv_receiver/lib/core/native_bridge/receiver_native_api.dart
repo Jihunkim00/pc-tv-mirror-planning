@@ -123,7 +123,7 @@ final class ReceiverSessionSnapshot {
     this.displayRefreshRateHz = 0,
     this.surfaceRequestedRateFps = 0,
     this.frameRateModeMatch = 'NOT_MATCHED',
-    this.actualPresentedFps = 0,
+    this.actualPresentedFps,
     this.lateFrameDropFps = 0,
     this.receivedFrameIntervalAverageMs = 0,
     this.receivedFrameIntervalP95Ms = 0,
@@ -285,7 +285,7 @@ final class ReceiverSessionSnapshot {
   final double displayRefreshRateHz;
   final double surfaceRequestedRateFps;
   final String frameRateModeMatch;
-  final double actualPresentedFps;
+  final double? actualPresentedFps;
   final double lateFrameDropFps;
   final double receivedFrameIntervalAverageMs;
   final double receivedFrameIntervalP95Ms;
@@ -507,7 +507,9 @@ final class ReceiverSessionSnapshot {
         'surfaceRequestedRateFps',
       ),
       frameRateModeMatch: _readOptionalString(json, 'frameRateModeMatch'),
-      actualPresentedFps: _readOptionalDouble(json, 'actualPresentedFps'),
+      actualPresentedFps: json['actualPresentedFps'] is num
+          ? (json['actualPresentedFps'] as num).toDouble()
+          : null,
       lateFrameDropFps: _readOptionalDouble(json, 'lateFrameDropFps'),
       receivedFrameIntervalAverageMs: _readOptionalDouble(
         json,

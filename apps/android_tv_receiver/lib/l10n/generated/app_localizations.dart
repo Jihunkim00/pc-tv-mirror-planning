@@ -253,13 +253,13 @@ abstract class AppLocalizations {
   /// No description provided for @receiveDecodePresent.
   ///
   /// In en, this message translates to:
-  /// **'Receive / Decode / Present'**
+  /// **'Receive / Decode / Surface release'**
   String get receiveDecodePresent;
 
   /// No description provided for @presentP95.
   ///
   /// In en, this message translates to:
-  /// **'Present p95'**
+  /// **'Surface release p95'**
   String get presentP95;
 
   /// No description provided for @latencyAvgP95.

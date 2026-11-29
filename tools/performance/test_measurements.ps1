@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/measurements.ps1"
+. "$PSScriptRoot/pacing_trace.ps1"
 
 $start = [DateTimeOffset]::Parse('2026-01-01T00:00:00Z')
 $end = $start.AddSeconds(30)
@@ -48,4 +49,69 @@ $delta = Compare-SessionCounters $first $second
 if ($session -ne 'ignored' -or $delta.senderDroppedFramesTotal -ne 40 -or $delta.cadenceSkipped -ne 32 -or
     $delta.captureReplaced -ne 'unavailable' -or $delta.encoderBackpressure -ne 'unavailable' -or
     $delta.surfaceReleasedScheduled -ne 0) { throw 'Counter deltas must preserve zeros and reject missing or reset counters.' }
+
+$trace = @'
+stage,atUs,ptsUs,queueDepth,value
+traceStart,100000,-1,-1,-1
+capture,199999,17,-1,-1
+capture,200000,0,-1,-1
+capture,240000,40000,-1,-1
+capture,310000,40000,-1,-1
+capture,403000,30000,-1,-1
+capture,500000,29000,-1,-1
+send,222500,0,-1,2000
+sendQueue,220500,-1,2,-1
+sendQueueOverflow,220500,-1,-1,3
+cadenceSkip,310000,-1,-1,-1
+traceEnd,510000,-1,-1,0
+'@
+$file = New-TemporaryFile
+try {
+    Set-Content -LiteralPath $file.FullName -Value $trace
+    $pacing = Measure-PacingTrace $file.FullName 200000 500000 (1000 / 24) Sender
+    $capture = $pacing.stages.capture
+    if ($pacing.status -ne 'available' -or $capture.frameCount -ne 4 -or $capture.fps -ne 13.333 -or
+        $capture.intervals.p50Ms -ne 70 -or $capture.intervals.p95Ms -ne 93 -or $capture.intervals.p99Ms -ne 93 -or
+        $capture.intervals.stddevMs -ne 21.7 -or $capture.gapsOver1_5x -ne 2 -or $capture.gapsOver2x -ne 1 -or
+        $capture.duplicatePts -ne 1 -or $capture.regressingPts -ne 1) {
+        throw 'The pacing window, interval distributions, gap counts or PTS counters are incorrect.'
+    }
+    if ($pacing.countDeltas.cadenceSkip -ne 1 -or $pacing.countDeltas.sendQueueOverflow -ne 3 -or
+        $pacing.countDeltas.encoderDrop -ne 0 -or $pacing.maxQueueDepthAtEnqueue.sendQueue -ne 2 -or
+        $pacing.localLatency.encodeCompletionToVideoSendStart.p50Ms -ne 2 -or
+        $pacing.stages.encodeOutput.frameCount -ne 0 -or $pacing.stages.encodeOutput.intervals -ne 'unavailable') {
+        throw 'Queue, loss, latency, and missing observations must be distinguished.'
+    }
+    if ((Measure-PacingTrace $file.FullName 1 500000 41.67 Sender).status -ne 'unavailable') {
+        throw 'A trace from a session that covers only part of the window cannot supply synchronized counts.'
+    }
+    Set-Content -LiteralPath $file.FullName -Value ($trace.Replace('510000,-1,-1,0','510000,-1,-1,1'))
+    if ((Measure-PacingTrace $file.FullName 200000 500000 41.67 Sender).status -ne 'unavailable') {
+        throw 'A full trace buffer must be reported as unavailable.'
+    }
+    $receiverTrace = @'
+stage,atUs,ptsUs,queueDepth,value
+traceStart,100000,-1,-1,-1
+codecCallbackRegistered,190000,-1,-1,-1
+surfaceRelease,220000,10000,-1,7500
+surfaceRelease,260000,50000,-1,8200
+renderCallback,509000,10000,-1,300000
+traceEnd,520000,-1,-1,0
+'@
+    Set-Content -LiteralPath $file.FullName -Value $receiverTrace
+    $receiver = Measure-PacingTrace $file.FullName 200000 500000 41.67 Receiver
+    if ($receiver.stages.renderCallback.frameCount -ne 0 -or
+        $receiver.surfaceReleaseCallbackCorrelation.matchingCallbackByTraceEnd -ne 1 -or
+        $receiver.surfaceReleaseCallbackCorrelation.missingMatchingCallbackByTraceEnd -ne 1 -or
+        $receiver.localLatency.decoderInputToSurfaceRelease.p95Ms -ne 8.2) {
+        throw 'Delayed callbacks must be distinguished from in-window callbacks and missing observations.'
+    }
+    Set-Content -LiteralPath $file.FullName -Value ($receiverTrace -replace '(?m)^codecCallbackRegistered.*\r?\n', '')
+    $receiver = Measure-PacingTrace $file.FullName 200000 500000 41.67 Receiver
+    if ($receiver.stages.Contains('renderCallback') -or $receiver.surfaceReleaseCallbackCorrelation -ne 'unavailable') {
+        throw 'An unsupported render callback must stay unavailable.'
+    }
+} finally {
+    Remove-Item -LiteralPath $file.FullName
+}
 Write-Output 'Measurement parser tests passed.'

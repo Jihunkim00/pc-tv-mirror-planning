@@ -10,6 +10,7 @@ param(
     [ValidateRange(5,600)][int]$DurationSeconds = 30,
     [ValidateRange(0,300)][int]$WarmupSeconds = 0,
     [switch]$BoundaryDiagnostics,
+    [switch]$FramePacingTrace,
     [string]$SourceCommit,
     [switch]$ReadSenderClipboard,
     [string]$SenderDiagnosticsFile
@@ -17,6 +18,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/local_test.ps1"
 . "$PSScriptRoot/measurements.ps1"
+. "$PSScriptRoot/pacing_trace.ps1"
 $null = New-Item -ItemType Directory -Path $OutputDirectory -Force
 $warmup = [Diagnostics.Stopwatch]::StartNew()
 if ($WarmupSeconds) {
@@ -31,6 +33,12 @@ function Read-DiagnosticText {
 }
 
 $androidStart = Get-AndroidLogStart $Adb $Serial
+$pacingStart = $null
+$pacingEnd = $null
+if ($FramePacingTrace) {
+    try { $pacingStart = Get-PacingBoundary $Adb $Serial }
+    catch { Write-Verbose $_.Exception.Message }
+}
 $start = [DateTimeOffset]::UtcNow
 $before = Get-SenderUsage $Sender
 $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -58,6 +66,15 @@ Start-Sleep -Milliseconds ([Math]::Max(0, $DurationSeconds * 1000 - $timer.Elaps
 $after = Get-SenderUsage $Sender
 $end = [DateTimeOffset]::UtcNow
 $timer.Stop()
+if ($FramePacingTrace) {
+    try { $pacingEnd = Get-PacingBoundary $Adb $Serial }
+    catch { Write-Verbose $_.Exception.Message }
+}
+$compositor = [ordered]@{status='unavailable'; reason='Compositor sample was not requested.'}
+if ($FramePacingTrace) {
+    try { $compositor = Get-VideoCompositorSample $Adb $Serial $OutputDirectory }
+    catch { $compositor.reason = $_.Exception.Message }
+}
 $snapshot = $null
 try {
     $lastSampleStart = if ($BoundaryDiagnostics) { $end.AddSeconds(-$leadSeconds - 1) } else { $start }
@@ -114,10 +131,12 @@ $result = [ordered]@{
     senderStartSnapshot = $firstSnapshot
     counterDeltaElapsedSeconds = $sampleSeconds
     counterDeltas = $deltas
+    pacingBoundaries = if ($FramePacingTrace) { [ordered]@{ start=$pacingStart; end=$pacingEnd } } else { $null }
     receiverVideoDecoder = $decoder
     senderUsage = $senderUsage
     receiverUsageAtEnd = $receiverUsage
     actualDisplayPresentationFps = 'unavailable'
+    emulatorCompositorSample = $compositor
     receiverLogWarningOrErrorLines = $warningCount
     issues = $issues
 }
