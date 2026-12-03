@@ -358,6 +358,28 @@ EncodableValue ToEncodable(const pctv::NativeSnapshot& snapshot) {
   map[EncodableValue("effectiveEncoderMode")] = EncodableValue(snapshot.effective_encoder_mode);
   map[EncodableValue("encoderFallbackReason")] = EncodableValue(snapshot.encoder_fallback_reason);
   map[EncodableValue("encoderAdapter")] = EncodableValue(snapshot.encoder_adapter);
+  const auto& input = snapshot.video_input;
+  const EncodableMap input_diagnostics{
+      {EncodableValue("requestedEncoderInputMode"), EncodableValue(input.requested_mode)},
+      {EncodableValue("effectiveEncoderInputMode"), EncodableValue(input.effective_mode)},
+      {EncodableValue("encoderInputFallbackReason"), EncodableValue(input.fallback_reason)},
+      {EncodableValue("colorConversionBackend"), EncodableValue(input.conversion_backend)},
+      {EncodableValue("captureAdapterLuid"), EncodableValue(input.capture_adapter)},
+      {EncodableValue("gpuBackedSamples"), EncodableValue(input.dxgi_inputs_accepted > 0)},
+      {EncodableValue("dxgiInputsAccepted"), EncodableValue(static_cast<int64_t>(input.dxgi_inputs_accepted))},
+      {EncodableValue("uncompressedReadbacks"), EncodableValue(static_cast<int64_t>(input.uncompressed_readbacks))},
+      {EncodableValue("cpuColorConversions"), EncodableValue(static_cast<int64_t>(input.cpu_color_conversions))},
+      {EncodableValue("cpuBgraCopies"), EncodableValue(static_cast<int64_t>(input.cpu_bgra_copies))},
+      {EncodableValue("cpuNv12SampleCopies"), EncodableValue(static_cast<int64_t>(input.cpu_nv12_sample_copies))},
+      {EncodableValue("gpuCopyResourceCalls"), EncodableValue(static_cast<int64_t>(input.gpu_copy_resource_calls))},
+      {EncodableValue("gpuColorConversions"), EncodableValue(static_cast<int64_t>(input.gpu_color_conversions))},
+      {EncodableValue("gpuPoolDrops"), EncodableValue(static_cast<int64_t>(input.gpu_pool_drops))},
+      {EncodableValue("gpuPoolPeak"), EncodableValue(static_cast<int64_t>(input.gpu_pool_peak))},
+      {EncodableValue("gpuPoolPayloadBytes"), EncodableValue(static_cast<int64_t>(input.gpu_pool_payload_bytes))},
+      {EncodableValue("gpuConversionAverageMs"), EncodableValue(input.gpu_conversion_average_ms)},
+      {EncodableValue("gpuFenceWaitAverageMs"), EncodableValue(input.gpu_fence_wait_average_ms)},
+  };
+  map[EncodableValue("videoInputDiagnostics")] = EncodableValue(input_diagnostics);
   map[EncodableValue("encoderClsid")] = EncodableValue(snapshot.encoder_clsid);
   map[EncodableValue("verifiedEncoderOptions")] = EncodableValue(snapshot.verified_encoder_options);
   map[EncodableValue("hardwareEncodeP50Ms")] = EncodableValue(snapshot.hardware_encode_p50_ms);

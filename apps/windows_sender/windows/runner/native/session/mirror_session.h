@@ -54,8 +54,18 @@ class MirrorSession {
   };
 
   bool StartVideoEncoder(const VideoStreamConfig& config,
-                         const DisplayCapture& capture,
+                         DisplayCapture& capture,
+                         const std::string& source_id,
                          std::string* error);
+  bool StartHardwareEncoderWorker(const VideoStreamConfig& config,
+                                  DisplayCapture& capture,
+                                  const std::string& input_fallback_reason,
+                                  std::string* error);
+  bool VerifyGpuInput(DisplayCapture& capture,
+                      std::vector<EncodedAccessUnit>* output,
+                      std::string* error);
+  bool AdmitVideoFrame(std::uint64_t capture_us, std::uint64_t source_pts_us,
+                       bool source_pts_valid);
   void ReleaseSessionResources();
   void FailVideoEncoder(
       const std::string& error,

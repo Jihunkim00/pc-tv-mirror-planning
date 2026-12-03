@@ -3,6 +3,7 @@
 
 #include "native/video/video_types.h"
 
+#include <d3d11.h>
 #include <mfidl.h>
 #include <mftransform.h>
 
@@ -22,6 +23,11 @@ namespace pctv {
 enum class EncoderMode { kSoftware, kAuto, kHardwareRequired };
 EncoderMode ParseEncoderMode(std::wstring_view value);
 EncoderMode RequestedEncoderMode();
+const char* EncoderModeName(EncoderMode mode);
+enum class EncoderInputMode { kCpu, kGpuAuto, kGpuRequired, kInvalid };
+EncoderInputMode ParseEncoderInputMode(std::wstring_view value);
+EncoderInputMode RequestedEncoderInputMode();
+const char* EncoderInputModeName(EncoderInputMode mode);
 std::vector<std::uint8_t> NormalizeHardwareH264Sample(
     const std::vector<std::uint8_t>& encoded,
     std::uint32_t advertised_nal_length_size);
@@ -31,6 +37,12 @@ struct H264EncoderDiagnostics {
   std::string effective_encoder_mode = "unavailable";
   std::string encoder_fallback_reason;
   std::string encoder_adapter;
+  std::string capture_adapter;
+  std::string requested_input_mode = "cpu";
+  std::string effective_input_mode = "unavailable";
+  std::string input_fallback_reason;
+  std::uint64_t dxgi_inputs_accepted = 0;
+  std::uint64_t cpu_nv12_sample_copies = 0;
   std::string encoder_clsid;
   std::string verified_encoder_options;
   double hardware_encode_p50_ms = 0;
@@ -97,7 +109,9 @@ class H264Encoder {
   H264Encoder& operator=(const H264Encoder&) = delete;
 
   bool Start(const VideoStreamConfig& config, std::string* error,
-             std::optional<LUID> capture_adapter = std::nullopt);
+             std::optional<LUID> capture_adapter = std::nullopt,
+             ID3D11Device* gpu_device = nullptr,
+             const std::string& input_fallback_reason = {});
   bool Start(std::string* error) {
     return Start(VideoStreamConfig{}, error);
   }
@@ -116,7 +130,9 @@ class H264Encoder {
 
  private:
   bool CreateHardwareEncoder(std::optional<LUID> capture_adapter,
+                             ID3D11Device* gpu_device,
                              std::string* error);
+  bool SetHardwareDevice(ID3D11Device* device, UINT32 aware, std::string* error);
   bool BeginStream(std::string* error);
   void ReleaseTransform();
   bool PumpHardwareEvents(std::vector<EncodedAccessUnit>* output,
@@ -140,10 +156,17 @@ class H264Encoder {
   winrt::com_ptr<IMFTransform> transform_;
   winrt::com_ptr<IMFActivate> hardware_activation_;
   winrt::com_ptr<HardwareEncoderEvents> hardware_events_;
+  winrt::com_ptr<IMFDXGIDeviceManager> dxgi_manager_;
+  winrt::com_ptr<ID3D11Device> gpu_device_;
   DWORD input_stream_id_ = 0;
   DWORD output_stream_id_ = 0;
   std::size_t need_input_ = 0;
-  std::deque<std::pair<LONGLONG, std::uint64_t>> submitted_;
+  struct SubmittedFrame {
+    LONGLONG sample_time;
+    std::uint64_t submitted_us;
+    std::shared_ptr<const GpuNv12Surface> surface;
+  };
+  std::deque<SubmittedFrame> submitted_;
   std::deque<std::pair<std::uint64_t, double>> hardware_encode_samples_;
   std::optional<LONGLONG> last_hardware_input_time_;
   std::uint32_t nal_length_size_ = 0;

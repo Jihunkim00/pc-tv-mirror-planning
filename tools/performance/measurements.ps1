@@ -22,6 +22,8 @@ function Convert-SenderDiagnostics {
     $worker = $fields['Worker accepted/processed/replaced/dropped'] -split '\s*/\s*'
     $backpressure = $fields['backpressure/notAccepting'] -split '\s*/\s*'
     $keyframe = $fields['keyframes/sinceLast/lastPtsUs/lastBytes'] -split '\s*/\s*'
+    $gop = $fields['keyframeIntervalFrames/lastIntervalFramesMs'] -split '\s*/\s*'
+    $videoBytes = $fields['encoded/transported AU bytes'] -split '\s*/\s*'
     $encodeLatency = $fields['hardwareEncodeP50/P95/P99Ms'] -split '\s*/\s*'
     $map = [ordered]@{
         encodeInputFps = if ($encode.Count -eq 2) { $encode[0] } else { $null }
@@ -45,6 +47,12 @@ function Convert-SenderDiagnostics {
         receiverPtsIntervalP50Ms = $fields.receiverPtsIntervalP50Ms
         targetFrameIntervalMs = $fields.targetFrameIntervalMs
         senderGeneratedPtsUs = $fields.senderGeneratedPtsUs
+        gpuConversionAverageMs = $fields.gpuConversionAverageMs
+        gpuFenceWaitAverageMs = $fields.gpuFenceWaitAverageMs
+        gpuPoolPeak = $fields.gpuPoolPeak
+        gpuPoolPayloadBytes = $fields.gpuPoolPayloadBytes
+        targetBitrateKbps = $fields.bitrateKbps
+        keyframeIntervalFrames = if ($gop.Count -eq 3) { $gop[0] } else { $null }
         lastKeyframePtsUs = if ($keyframe.Count -eq 4) { $keyframe[2] } else { $null }
     }
     $counters = [ordered]@{
@@ -61,6 +69,16 @@ function Convert-SenderDiagnostics {
         renderCallbacks = $fields.onFrameRenderedCallbackCount
         receiverPtsRegressions = $fields.receiverPtsRegressionCount
         hardwarePendingFrames = $fields.hardwarePendingFrames
+        dxgiInputsAccepted = $fields.dxgiInputsAccepted
+        uncompressedReadbacks = $fields.uncompressedReadbacks
+        cpuColorConversions = $fields.cpuColorConversions
+        cpuBgraCopies = $fields.cpuBgraCopies
+        cpuNv12SampleCopies = $fields.cpuNv12SampleCopies
+        gpuCopyResourceCalls = $fields.gpuCopyResourceCalls
+        gpuColorConversions = $fields.gpuColorConversions
+        gpuPoolDrops = $fields.gpuPoolDrops
+        encodedVideoBytes = if ($videoBytes.Count -eq 2) { $videoBytes[0] } else { $null }
+        transportedVideoBytes = if ($videoBytes.Count -eq 2) { $videoBytes[1] } else { $null }
     }
     foreach ($key in @($map.Keys)) {
         $value = 0.0
@@ -86,6 +104,12 @@ function Convert-SenderDiagnostics {
         encoder = if ($fields.encoder) { $fields.encoder } else { 'unavailable' }
         requestedEncoderMode = $fields.requestedEncoderMode
         effectiveEncoderMode = $fields.effectiveEncoderMode
+        requestedEncoderInputMode = $fields.requestedEncoderInputMode
+        effectiveEncoderInputMode = $fields.effectiveEncoderInputMode
+        encoderInputFallbackReason = $fields.encoderInputFallbackReason
+        colorConversionBackend = $fields.colorConversionBackend
+        captureAdapterLuid = $fields.captureAdapterLuid
+        gpuBackedSamples = if ($fields.gpuBackedSamples -in 'true','false') { $fields.gpuBackedSamples -eq 'true' } else { 'unavailable' }
         encoderFallbackReason = $fields.encoderFallbackReason
         encoderAdapter = $fields.encoderAdapter
         encoderClsid = $fields.encoderClsid

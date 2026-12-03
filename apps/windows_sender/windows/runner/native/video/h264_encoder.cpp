@@ -3,6 +3,7 @@
 #endif
 
 #include "native/video/h264_encoder.h"
+#include "native/video/gpu_nv12_converter.h"
 
 #include <codecapi.h>
 #include <dxgi1_2.h>
@@ -106,17 +107,6 @@ constexpr std::size_t kMaxAccessUnitBytes = 8 * 1024 * 1024;
 constexpr std::size_t kMaxParameterSetBytes = 64 * 1024;
 constexpr std::uint64_t kHardwareStallUs = 500'000;
 
-const char* ModeName(EncoderMode mode) {
-  switch (mode) {
-    case EncoderMode::kAuto:
-      return "auto";
-    case EncoderMode::kHardwareRequired:
-      return "hardware_required";
-    default:
-      return "software";
-  }
-}
-
 constexpr std::uint64_t kRollingWindowUs = 5'000'000;
 
 std::uint64_t NowUs() {
@@ -187,6 +177,27 @@ bool Failed(HRESULT hr, const char* operation, std::string* error) {
   *error = HResultText(operation, hr);
   return true;
 }
+
+std::string AdapterLuidText(LUID luid) {
+  std::ostringstream text;
+  text << std::hex << luid.HighPart << ':' << luid.LowPart;
+  return text.str();
+}
+
+// The DXGI buffer owns this lease even if the MFT drops the IMFSample while
+// keeping the IMFMediaBuffer. The encoder also leases submitted input through
+// timestamp-matched output, covering processing after an early COM release.
+class DxgiBufferLease : public winrt::implements<DxgiBufferLease, IUnknown> {
+ public:
+  explicit DxgiBufferLease(std::shared_ptr<const GpuNv12Surface> surface)
+      : surface_(std::move(surface)) {}
+
+ private:
+  std::shared_ptr<const GpuNv12Surface> surface_;
+};
+
+constexpr GUID kDxgiBufferLeaseKey{
+    0x3f07f472, 0x0884, 0x4112, {0xac, 0x9f, 0xf5, 0xec, 0xf6, 0x80, 0xbd, 0x92}};
 
 std::string VideoFormatText(const char* prefix, const VideoStreamConfig& config) {
   std::ostringstream stream;
@@ -517,6 +528,31 @@ std::vector<std::uint8_t> BlobAttribute(IMFAttributes* attributes,
 
 }  // namespace
 
+const char* EncoderModeName(EncoderMode mode) {
+  switch (mode) {
+    case EncoderMode::kAuto:
+      return "auto";
+    case EncoderMode::kHardwareRequired:
+      return "hardware_required";
+    default:
+      return "software";
+  }
+}
+
+const char* EncoderInputModeName(EncoderInputMode mode) {
+  switch (mode) {
+    case EncoderInputMode::kCpu:
+      return "cpu";
+    case EncoderInputMode::kGpuAuto:
+      return "gpu_auto";
+    case EncoderInputMode::kGpuRequired:
+      return "gpu_required";
+    case EncoderInputMode::kInvalid:
+      return "invalid";
+  }
+  return "invalid";
+}
+
 EncoderMode ParseEncoderMode(std::wstring_view value) {
   if (value == L"auto") {
     return EncoderMode::kAuto;
@@ -533,6 +569,27 @@ EncoderMode RequestedEncoderMode() {
       GetEnvironmentVariableW(L"PCTV_MIRROR_ENCODER_MODE", value, ARRAYSIZE(value));
   return length < ARRAYSIZE(value) ? ParseEncoderMode({value, length})
                                    : EncoderMode::kSoftware;
+}
+
+EncoderInputMode ParseEncoderInputMode(std::wstring_view value) {
+  if (value.empty() || value == L"cpu") {
+    return EncoderInputMode::kCpu;
+  }
+  if (value == L"gpu_auto") {
+    return EncoderInputMode::kGpuAuto;
+  }
+  if (value == L"gpu_required") {
+    return EncoderInputMode::kGpuRequired;
+  }
+  return EncoderInputMode::kInvalid;
+}
+
+EncoderInputMode RequestedEncoderInputMode() {
+  wchar_t value[24]{};
+  const DWORD length = GetEnvironmentVariableW(
+      L"PCTV_MIRROR_ENCODER_INPUT_MODE", value, ARRAYSIZE(value));
+  return length < ARRAYSIZE(value) ? ParseEncoderInputMode({value, length})
+                                   : EncoderInputMode::kInvalid;
 }
 
 std::vector<std::uint8_t> NormalizeHardwareH264Sample(
@@ -557,7 +614,9 @@ H264Encoder::~H264Encoder() {
 }
 
 bool H264Encoder::Start(const VideoStreamConfig& config, std::string* error,
-                        std::optional<LUID> capture_adapter) {
+                        std::optional<LUID> capture_adapter,
+                        ID3D11Device* gpu_device,
+                        const std::string& input_fallback_reason) {
   Stop();
   if (config.width < 16 || config.height < 16 || config.fps <= 0 ||
       config.bitrate_kbps <= 0 || config.keyframe_interval_frames <= 0) {
@@ -566,13 +625,32 @@ bool H264Encoder::Start(const VideoStreamConfig& config, std::string* error,
   }
   config_ = config;
   const auto mode = RequestedEncoderMode();
+  const auto input_mode = RequestedEncoderInputMode();
   {
     std::scoped_lock lock(diagnostics_mutex_);
     diagnostics_ = H264EncoderDiagnostics{};
-    diagnostics_.requested_encoder_mode = ModeName(mode);
+    diagnostics_.requested_encoder_mode = EncoderModeName(mode);
+    diagnostics_.requested_input_mode = EncoderInputModeName(input_mode);
+    diagnostics_.input_fallback_reason = input_fallback_reason;
+    if (capture_adapter) {
+      diagnostics_.capture_adapter = AdapterLuidText(*capture_adapter);
+    }
     diagnostics_.encoder_input_format = VideoFormatText("NV12", config_);
     diagnostics_.encoder_output_format = VideoFormatText("H.264", config_);
     diagnostics_.keyframe_interval_frames = config_.keyframe_interval_frames;
+  }
+  if (input_mode == EncoderInputMode::kInvalid ||
+      (mode == EncoderMode::kSoftware && input_mode != EncoderInputMode::kCpu) ||
+      (input_mode == EncoderInputMode::kCpu && gpu_device)) {
+    *error = "Incompatible H.264 encoder and input modes";
+    return false;
+  }
+  if (!gpu_device &&
+      (input_mode == EncoderInputMode::kGpuRequired ||
+       (input_mode == EncoderInputMode::kGpuAuto && input_fallback_reason.empty()))) {
+    *error = HResultText("GPU encoder input requires the WGC D3D11 device",
+                         E_NOINTERFACE);
+    return false;
   }
 
   if (Failed(MFStartup(MF_VERSION, MFSTARTUP_LITE), "MFStartup", error)) {
@@ -582,12 +660,13 @@ bool H264Encoder::Start(const VideoStreamConfig& config, std::string* error,
 
   std::string hardware_error;
   if (mode != EncoderMode::kSoftware &&
-      !CreateHardwareEncoder(capture_adapter, &hardware_error)) {
+      !CreateHardwareEncoder(capture_adapter, gpu_device, &hardware_error)) {
     std::scoped_lock lock(diagnostics_mutex_);
     diagnostics_.encoder_fallback_reason = hardware_error;
   }
   if (!transform_) {
-    if (mode == EncoderMode::kHardwareRequired || config_.require_hardware_encoder) {
+    if (gpu_device || mode == EncoderMode::kHardwareRequired ||
+        config_.require_hardware_encoder) {
       *error = hardware_error.empty()
                    ? "This profile requires the opt-in hardware H.264 encoder"
                    : hardware_error;
@@ -607,6 +686,7 @@ bool H264Encoder::Start(const VideoStreamConfig& config, std::string* error,
     }
     diagnostics_.effective_encoder_mode = "software";
   }
+  diagnostics_.effective_input_mode = gpu_device ? "gpu" : "cpu";
 
   sequence_header_.clear();
   parameter_sets_ = {};
@@ -641,8 +721,12 @@ bool H264Encoder::Encode(const Nv12Frame& frame,
   const std::size_t expected_input_bytes =
       static_cast<std::size_t>(config_.width) * config_.height * 3 / 2;
   const std::size_t input_bytes = frame.payload_size();
+  const bool gpu_input = frame.gpu_surface != nullptr;
   if (frame.width != config_.width || frame.height != config_.height ||
-      input_bytes != expected_input_bytes || frame.data.size() < input_bytes) {
+      gpu_input != static_cast<bool>(gpu_device_) ||
+      (gpu_input ? !frame.data.empty()
+                 : input_bytes != expected_input_bytes ||
+                       frame.data.size() < input_bytes)) {
     *error = "NV12 frame dimensions or payload size do not match encoder input";
     return false;
   }
@@ -682,24 +766,60 @@ bool H264Encoder::Encode(const Nv12Frame& frame,
   if (Failed(hr, "MFCreateSample", error)) {
     return false;
   }
-  hr = MFCreateMemoryBuffer(static_cast<DWORD>(input_bytes), buffer.put());
-  if (Failed(hr, "MFCreateMemoryBuffer", error)) {
+  double nv12_copy_ms = 0;
+  if (gpu_input) {
+    auto* texture = frame.gpu_surface->texture.get();
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    winrt::com_ptr<ID3D11Device> texture_device;
+    texture->GetDevice(texture_device.put());
+    if (texture_device.get() != gpu_device_.get() ||
+        desc.Format != DXGI_FORMAT_NV12 || desc.Usage != D3D11_USAGE_DEFAULT ||
+        desc.CPUAccessFlags != 0 || desc.Width != static_cast<UINT>(frame.width) ||
+        desc.Height != static_cast<UINT>(frame.height)) {
+      *error = HResultText("GPU NV12 texture does not match the encoder device/type",
+                           E_INVALIDARG);
+      return false;
+    }
+    hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), texture, 0, FALSE,
+                                    buffer.put());
+    if (Failed(hr, "MFCreateDXGISurfaceBuffer(NV12)", error)) {
+      return false;
+    }
+    const auto dxgi = buffer.try_as<IMFDXGIBuffer>();
+    const auto lease = winrt::make_self<DxgiBufferLease>(frame.gpu_surface);
+    if (!dxgi || Failed(dxgi->SetUnknown(kDxgiBufferLeaseKey, lease.get()),
+                        "IMFDXGIBuffer::SetUnknown(surface lease)", error)) {
+      if (!dxgi) {
+        *error = HResultText("QueryInterface(IMFDXGIBuffer)", E_NOINTERFACE);
+      }
+      return false;
+    }
+    if (Failed(buffer->SetCurrentLength(static_cast<DWORD>(expected_input_bytes)),
+               "SetCurrentLength(DXGI NV12)", error)) {
+      return false;
+    }
+  } else {
+    hr = MFCreateMemoryBuffer(static_cast<DWORD>(input_bytes), buffer.put());
+    if (Failed(hr, "MFCreateMemoryBuffer", error)) {
+      return false;
+    }
+    BYTE* destination = nullptr;
+    DWORD max_length = 0;
+    DWORD current_length = 0;
+    hr = buffer->Lock(&destination, &max_length, &current_length);
+    if (Failed(hr, "IMFMediaBuffer::Lock", error)) {
+      return false;
+    }
+    const auto copy_started_us = NowUs();
+    std::copy(frame.data.begin(), frame.data.begin() + input_bytes, destination);
+    nv12_copy_ms = UsToMs(NowUs() - copy_started_us);
+    buffer->Unlock();
+    buffer->SetCurrentLength(static_cast<DWORD>(input_bytes));
+  }
+  if (Failed(sample->AddBuffer(buffer.get()), "IMFSample::AddBuffer(NV12)", error)) {
     return false;
   }
-
-  BYTE* destination = nullptr;
-  DWORD max_length = 0;
-  DWORD current_length = 0;
-  hr = buffer->Lock(&destination, &max_length, &current_length);
-  if (Failed(hr, "IMFMediaBuffer::Lock", error)) {
-    return false;
-  }
-  const auto nv12_copy_started_us = NowUs();
-  std::copy(frame.data.begin(), frame.data.begin() + input_bytes, destination);
-  const auto nv12_copy_completed_us = NowUs();
-  buffer->Unlock();
-  buffer->SetCurrentLength(static_cast<DWORD>(input_bytes));
-  sample->AddBuffer(buffer.get());
   const auto sample_id = next_input_sample_id_++;
   const auto buffer_id = next_input_buffer_id_++;
   {
@@ -708,6 +828,7 @@ bool H264Encoder::Encode(const Nv12Frame& frame,
     diagnostics_.encoder_input_buffer_id = buffer_id;
     ++diagnostics_.input_sample_create_count;
     ++diagnostics_.input_buffer_create_count;
+    diagnostics_.cpu_nv12_sample_copies += !gpu_input;
     diagnostics_.input_buffer_pool_size = 0;
     diagnostics_.input_buffers_in_flight = 0;
     diagnostics_.input_buffer_reuse_count = 0;
@@ -726,8 +847,11 @@ bool H264Encoder::Encode(const Nv12Frame& frame,
   }
   const LONGLONG sample_time =
       static_cast<LONGLONG>((frame.pts_us - first_pts_us_) * 10);
-  sample->SetSampleTime(sample_time);
-  sample->SetSampleDuration(10'000'000 / config_.fps);
+  if (Failed(sample->SetSampleTime(sample_time), "SetSampleTime", error) ||
+      Failed(sample->SetSampleDuration(10'000'000 / config_.fps),
+             "SetSampleDuration", error)) {
+    return false;
+  }
   if (hardware_events_ &&
       (sample_time < 0 || (last_hardware_input_time_ &&
                            sample_time <= *last_hardware_input_time_))) {
@@ -742,8 +866,9 @@ bool H264Encoder::Encode(const Nv12Frame& frame,
   const auto sample_prepared_us = NowUs();
   {
     std::scoped_lock lock(diagnostics_mutex_);
-    RecordSample(&nv12_copy_samples_, nv12_copy_completed_us,
-                 UsToMs(nv12_copy_completed_us - nv12_copy_started_us));
+    if (!gpu_input) {
+      RecordSample(&nv12_copy_samples_, sample_prepared_us, nv12_copy_ms);
+    }
     RecordSample(&sample_prepare_samples_, sample_prepared_us,
                  UsToMs(sample_prepared_us - sample_prepare_started_us));
     if (frame.capture_callback_us > 0 &&
@@ -773,20 +898,33 @@ bool H264Encoder::Encode(const Nv12Frame& frame,
     ++diagnostics_.process_input_calls;
   }
   if (hardware_events_) {
-    if (Failed(hr, "Hardware H.264 ProcessInput after NeedInput", error)) {
+    if (Failed(hr, gpu_input ? "Hardware H.264 ProcessInput(DXGI NV12)"
+                             : "Hardware H.264 ProcessInput after NeedInput",
+               error)) {
       return false;
     }
     --need_input_;
     last_hardware_input_time_ = sample_time;
-    submitted_.emplace_back(sample_time, input_done_us);
+    submitted_.push_back({sample_time, input_done_us, frame.gpu_surface});
     {
       std::scoped_lock lock(diagnostics_mutex_);
       ++diagnostics_.process_input_accepted;
+      diagnostics_.dxgi_inputs_accepted += gpu_input;
       diagnostics_.hardware_pending_frames = static_cast<int>(submitted_.size());
     }
     if (input_accepted != nullptr) {
       *input_accepted = true;
     }
+#if defined(PCTV_MIRROR_ENCODER_TEST)
+    // Exercise shutdown after real GPU ProcessInput with output still queued.
+    wchar_t defer_output[2]{};
+    if (gpu_input &&
+        GetEnvironmentVariableW(L"PCTV_MIRROR_TEST_DEFER_GPU_OUTPUT",
+                                defer_output, ARRAYSIZE(defer_output)) == 1 &&
+        defer_output[0] == L'1') {
+      return true;
+    }
+#endif
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(8);
     return PumpHardwareEvents(output, deadline, false, error);
@@ -918,6 +1056,9 @@ void H264Encoder::ReleaseTransform() {
       }
       transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
     }
+    if (dxgi_manager_) {
+      transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+    }
     if (const auto shutdown = transform_.try_as<IMFShutdown>(); hardware_activation_ && shutdown) {
       shutdown->Shutdown();
     }
@@ -933,11 +1074,14 @@ void H264Encoder::ReleaseTransform() {
   need_input_ = 0;
   hardware_stream_started_ = false;
   submitted_.clear();
+  dxgi_manager_ = nullptr;
+  gpu_device_ = nullptr;
   last_hardware_input_time_.reset();
   nal_length_size_ = 0;
 }
 
 bool H264Encoder::CreateHardwareEncoder(std::optional<LUID> capture_adapter,
+                                        ID3D11Device* gpu_device,
                                         std::string* error) {
   wchar_t force_failure[2]{};
   if (GetEnvironmentVariableW(L"PCTV_MIRROR_TEST_FAIL_HARDWARE_ENCODER",
@@ -953,6 +1097,10 @@ bool H264Encoder::CreateHardwareEncoder(std::optional<LUID> capture_adapter,
   constexpr UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
   const auto enumerate_adapter = reinterpret_cast<decltype(&MFTEnum2)>(
       GetProcAddress(GetModuleHandleW(L"mfplat.dll"), "MFTEnum2"));
+  if (gpu_device && (!capture_adapter || !enumerate_adapter)) {
+    *error = HResultText("Adapter-bound GPU H.264 enumeration", E_NOINTERFACE);
+    return false;
+  }
 
   auto try_candidates = [&](const DXGI_ADAPTER_DESC1* adapter) {
     IMFActivate** raw = nullptr;
@@ -1031,7 +1179,8 @@ bool H264Encoder::CreateHardwareEncoder(std::optional<LUID> capture_adapter,
                                    &diagnostics_);
             diagnostics_.selected_encoder_async = true;
             diagnostics_.encoder_d3d11_aware = aware != FALSE;
-            if (ConfigureTypes(&candidate_error) && BeginStream(&candidate_error)) {
+            if ((!gpu_device || SetHardwareDevice(gpu_device, aware, &candidate_error)) &&
+                ConfigureTypes(&candidate_error) && BeginStream(&candidate_error)) {
               diagnostics_.selected_encoder_hardware = true;
               diagnostics_.effective_encoder_mode = "hardware";
               selected = true;
@@ -1075,10 +1224,22 @@ bool H264Encoder::CreateHardwareEncoder(std::optional<LUID> capture_adapter,
     }
     adapter_query_available = !adapters.empty();
     for (const auto& adapter : adapters) {
+      if (gpu_device &&
+          (adapter.AdapterLuid.LowPart != capture_adapter->LowPart ||
+           adapter.AdapterLuid.HighPart != capture_adapter->HighPart)) {
+        continue;
+      }
       if (try_candidates(&adapter)) {
         return true;
       }
     }
+  }
+  if (gpu_device) {
+    if (error->empty()) {
+      *error = HResultText("No hardware H.264 MFT registered on WGC adapter",
+                           DXGI_ERROR_NOT_FOUND);
+    }
+    return false;
   }
   // Unbound enumeration supports older Windows 10 runtimes and MFTs which
   // register no adapter. No adapter identity is claimed for that path.
@@ -1089,6 +1250,28 @@ bool H264Encoder::CreateHardwareEncoder(std::optional<LUID> capture_adapter,
     *error = "No registered hardware H.264 MFT accepts NV12";
   }
   return false;
+}
+
+bool H264Encoder::SetHardwareDevice(ID3D11Device* device, UINT32 aware,
+                                     std::string* error) {
+  if (!aware) {
+    *error = HResultText("Hardware H.264 MFT lacks MF_SA_D3D11_AWARE", E_NOINTERFACE);
+    return false;
+  }
+  UINT reset_token = 0;
+  winrt::com_ptr<IMFDXGIDeviceManager> manager;
+  if (Failed(MFCreateDXGIDeviceManager(&reset_token, manager.put()),
+             "MFCreateDXGIDeviceManager", error) ||
+      Failed(manager->ResetDevice(device, reset_token),
+             "IMFDXGIDeviceManager::ResetDevice(WGC device)", error) ||
+      Failed(transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                        reinterpret_cast<ULONG_PTR>(manager.get())),
+             "MFT_MESSAGE_SET_D3D_MANAGER", error)) {
+    return false;
+  }
+  dxgi_manager_ = std::move(manager);
+  gpu_device_.copy_from(device);
+  return true;
 }
 
 bool H264Encoder::Poll(std::vector<EncodedAccessUnit>* output, std::string* error) {
@@ -1127,7 +1310,8 @@ bool H264Encoder::PumpHardwareEvents(
       return false;
     }
   }
-  if (!submitted_.empty() && NowUs() - submitted_.front().second > kHardwareStallUs) {
+  if (!submitted_.empty() &&
+      NowUs() - submitted_.front().submitted_us > kHardwareStallUs) {
     *error = "Hardware H.264 encoder stalled with an outstanding input";
     return false;
   }
@@ -1137,12 +1321,12 @@ bool H264Encoder::PumpHardwareEvents(
 bool H264Encoder::ReadHardwareSampleTime(IMFSample* sample, LONGLONG* time,
                                          std::string* error) {
   if (FAILED(sample->GetSampleTime(time)) || submitted_.empty() ||
-      *time < 0 || *time != submitted_.front().first) {
+      *time < 0 || *time != submitted_.front().sample_time) {
     *error = "Hardware H.264 output PTS does not match the oldest submitted frame";
     return false;
   }
   const auto now = NowUs();
-  const auto submitted_us = submitted_.front().second;
+  const auto submitted_us = submitted_.front().submitted_us;
   submitted_.pop_front();
   std::scoped_lock lock(diagnostics_mutex_);
   RecordSample(&hardware_encode_samples_, now, UsToMs(now - submitted_us));

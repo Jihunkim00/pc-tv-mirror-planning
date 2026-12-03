@@ -15,6 +15,7 @@ param(
     [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$SourceCommit,
     [ValidateRange(30,3600)][int]$BuildTimeoutSeconds = 900,
     [ValidateRange(0,16)][int]$PatternScreenIndex = 0,
+    [switch]$FullscreenPattern,
     [switch]$SkipPattern,
     [switch]$ReadSenderClipboard,
     [string]$SenderDiagnosticsFile,
@@ -22,9 +23,11 @@ param(
     [string]$SenderExecutablePath,
     [string]$ReceiverApkPath,
     [ValidateSet('software','auto','hardware_required')][string]$EncoderMode,
+    [ValidateSet('cpu','gpu_auto','gpu_required')][string]$EncoderInputMode,
     [switch]$RefreshDependencies,
     [switch]$LegacyCoroutineToolset,
     [ValidateSet('Auto','Direct','AdbForward')][string]$Network = 'Auto',
+    [ValidateRange(1,65535)][int]$AdbForwardPort,
     [ValidateSet('DPAD_UP','DPAD_DOWN','DPAD_LEFT','DPAD_RIGHT','DPAD_CENTER','ENTER','BACK','MENU','MEDIA_PLAY_PAUSE')]
     [string[]]$RemoteKeys
 )
@@ -93,6 +96,7 @@ try {
     $senderOptions = @{ ProjectRoot = $project.Root; ExecutablePath = $build.SenderExe
         SettingsDirectory = (Join-Path $directory 'sender-settings') }
     if ($EncoderMode) { $senderOptions.EncoderMode = $EncoderMode }
+    if ($EncoderInputMode) { $senderOptions.EncoderInputMode = $EncoderInputMode }
     if ($FramePacingTrace) { $senderOptions.PacingTracePath = $senderTrace }
     $sender = & "$PSScriptRoot/start_sender.ps1" @senderOptions
     $result.sender = [ordered]@{ pid = $sender.ProcessId; executable = $sender.Executable; reused = $sender.Reused }
@@ -126,9 +130,13 @@ try {
         } elseif ($Network -eq 'Direct') {
             throw 'Direct Windows-to-guest TCP connectivity failed.'
         } else {
-            $mapping = Invoke-TestAdb $sdk.Adb $serial @('forward','--no-rebind','tcp:0',"tcp:$($project.Port)")
-            if ($mapping.StdOut.Trim() -notmatch '^\d+$') { throw "ADB did not report an allocated host port: $($mapping.StdOut)" }
-            $forwardPort = [int]$mapping.StdOut.Trim()
+            $mapping = Invoke-TestAdb $sdk.Adb $serial @('forward','--no-rebind',"tcp:$AdbForwardPort","tcp:$($project.Port)")
+            if ($AdbForwardPort) {
+                $forwardPort = $AdbForwardPort
+            } else {
+                if ($mapping.StdOut.Trim() -notmatch '^\d+$') { throw "ADB did not report an allocated host port: $($mapping.StdOut)" }
+                $forwardPort = [int]$mapping.StdOut.Trim()
+            }
             $result.network.transport = 'adb_forward'
             $result.network.senderAddress = [Net.IPAddress]::Loopback.ToString()
             $result.network.senderPort = $forwardPort
@@ -139,6 +147,7 @@ try {
             $powershell = Resolve-TestTool powershell.exe
             $patternArgs = @('-NoProfile','-STA','-File',"$PSScriptRoot/show_test_pattern.ps1",'-ScreenIndex',
                 "$PatternScreenIndex",'-MaximumSeconds',($StreamTimeoutSeconds + $WarmupSeconds + $DurationSeconds + 25))
+            if ($FullscreenPattern) { $patternArgs += '-FullScreen' }
             $patternInfo = New-Object Diagnostics.ProcessStartInfo
             $patternInfo.FileName = $powershell
             $patternInfo.Arguments = ($patternArgs | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '

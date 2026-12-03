@@ -106,6 +106,9 @@ final class DiagnosticsClipboardFormatter {
       'effectiveEncoderMode: ${value(s?.effectiveEncoderMode)}',
       'encoderFallbackReason: ${value(s?.encoderFallbackReason)}',
       'encoderAdapter: ${value(s?.encoderAdapter)}',
+      if (s != null)
+        for (final entry in s.videoInputDiagnostics.entries)
+          '${entry.key}: ${entry.value is double ? (entry.value as double).toStringAsFixed(3) : value(entry.value)}',
       'encoderClsid: ${value(s?.encoderClsid)}',
       'encoderVerifiedOptions: ${value(s?.verifiedEncoderOptions)}',
       'encoderAsync: ${value(s?.selectedEncoderAsync)}',

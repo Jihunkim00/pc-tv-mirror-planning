@@ -97,11 +97,13 @@ function Measure-PacingTrace {
         $frameStages = 'wgcArrival','wgcAcquire','wgcLatest','captureAdmission','capture','conversion','encodeInput',
             'encodeOutput','send'
         $countStages = 'cadenceSkip','wgcReplaced','captureHandoffReplacement','captureHandoffDrop',
-            'captureReadyQueueOverflow','encoderDrop','sendQueueOverflow','staleSendDrop'
-        $queueStages = 'captureReadyQueue','sendQueue'
+            'captureReadyQueueOverflow','encoderDrop','sendQueueOverflow','staleSendDrop','gpuPoolDrop'
+        $queueStages = 'captureReadyQueue','sendQueue','gpuConversion'
         $latencyStages = [ordered]@{
             wgcSourceToAcquisition = 'wgcLatest'
             captureToConversion = 'conversion'
+            gpuSubmitToCompletion = 'gpuConversion'
+            gpuFenceWait = 'gpuFenceWait'
             encoderCall = 'encodeCall'
             encodeCompletionToVideoSendStart = 'send'
             videoSocketWrite = 'videoSocketWrite'

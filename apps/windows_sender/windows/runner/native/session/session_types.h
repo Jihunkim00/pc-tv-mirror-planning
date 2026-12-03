@@ -8,6 +8,26 @@
 
 namespace pctv {
 
+struct VideoInputDiagnostics {
+  std::string requested_mode;
+  std::string effective_mode;
+  std::string fallback_reason;
+  std::string conversion_backend;
+  std::string capture_adapter;
+  std::uint64_t dxgi_inputs_accepted = 0;
+  std::uint64_t uncompressed_readbacks = 0;
+  std::uint64_t cpu_color_conversions = 0;
+  std::uint64_t cpu_bgra_copies = 0;
+  std::uint64_t cpu_nv12_sample_copies = 0;
+  std::uint64_t gpu_copy_resource_calls = 0;
+  std::uint64_t gpu_color_conversions = 0;
+  std::uint64_t gpu_pool_drops = 0;
+  std::uint64_t gpu_pool_peak = 0;
+  std::uint64_t gpu_pool_payload_bytes = 0;
+  double gpu_conversion_average_ms = 0;
+  double gpu_fence_wait_average_ms = 0;
+};
+
 struct NativeSnapshot {
   std::string state;
   std::string user_message;
@@ -158,6 +178,7 @@ struct NativeSnapshot {
   std::string effective_encoder_mode;
   std::string encoder_fallback_reason;
   std::string encoder_adapter;
+  VideoInputDiagnostics video_input{};
   std::string encoder_clsid;
   std::string verified_encoder_options;
   double hardware_encode_p50_ms = 0;

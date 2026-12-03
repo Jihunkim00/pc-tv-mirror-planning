@@ -134,6 +134,15 @@ void main() {
       'receiverSurfaceHeight': 1080,
       'receiverDecoderFormatChangeCount': 1,
       'receiverPresentedFpsRecent': 21.5,
+      'bgraToNv12Mode': 'd3d11VideoProcessor',
+      'gpuReadbackPerFrame': false,
+      'videoInputDiagnostics': <Object?, Object?>{
+        'requestedEncoderInputMode': 'gpu_required',
+        'effectiveEncoderInputMode': 'gpu',
+        'gpuBackedSamples': true,
+        'uncompressedReadbacks': 0,
+        'gpuFenceWaitAverageMs': 0.235,
+      },
     });
     final text = DiagnosticsClipboardFormatter.format(
       snapshot: snapshot,
@@ -142,6 +151,12 @@ void main() {
     );
 
     expect(text, contains('sourceTexture:'));
+    expect(text, contains('requestedEncoderInputMode: gpu_required'));
+    expect(text, contains('effectiveEncoderInputMode: gpu'));
+    expect(text, contains('gpuBackedSamples: true'));
+    expect(text, contains('uncompressedReadbacks: 0'));
+    expect(text, contains('gpuFenceWaitAverageMs: 0.235'));
+    expect(text, contains('gpuPath: d3d11VideoProcessor readback=false'));
     expect(text, contains('FrameArrived FPS: 60.00'));
     expect(text, contains('TryGetNextFrame nulls: 2'));
     expect(text, contains('Worker D3D lock wait avg/p95Ms: 0.10 / 0.25'));

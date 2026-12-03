@@ -489,6 +489,16 @@ MirrorSession::~MirrorSession() { Stop(); }
 NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
   Stop();
   ResetCounters();
+  const auto input_mode = RequestedEncoderInputMode();
+  if (input_mode == EncoderInputMode::kInvalid ||
+      (input_mode != EncoderInputMode::kCpu &&
+       RequestedEncoderMode() == EncoderMode::kSoftware)) {
+    SetSessionError(
+        "ENCODER_NOT_AVAILABLE", "Choose a supported encoder and input mode.",
+        "PCTV_MIRROR_ENCODER_INPUT_MODE must be cpu, gpu_auto, or gpu_required. "
+        "GPU modes require auto or hardware_required encoding.");
+    return Snapshot();
+  }
   pacing_trace_.Start(NowUs());
 
   if (options.request_json.empty()) {
@@ -645,10 +655,11 @@ NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
             error};
   }
 
-  if (!StartVideoEncoder(applied_video, *capture, &error)) {
-    if ((requested_4k && IsExperimental4k30(applied_video)) ||
-        (requested_fhd60 && IsHighQuality1080p60(applied_video) &&
-         RequestedEncoderMode() != EncoderMode::kHardwareRequired)) {
+  if (!StartVideoEncoder(applied_video, *capture, options.source_id, &error)) {
+    if (input_mode != EncoderInputMode::kGpuRequired &&
+        ((requested_4k && IsExperimental4k30(applied_video)) ||
+         (requested_fhd60 && IsHighQuality1080p60(applied_video) &&
+          RequestedEncoderMode() != EncoderMode::kHardwareRequired))) {
       capture->Stop();
       transport_.Close();
       applied_video = requested_fhd60 ? HighQuality1080p60Fallback(options.video)
@@ -683,29 +694,19 @@ NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
                 "CAPTURE_PERMISSION_DENIED",
                 error};
       }
-      if (!StartVideoEncoder(applied_video, *capture, &error)) {
+      if (!StartVideoEncoder(applied_video, *capture, options.source_id, &error)) {
         capture->Stop();
         transport_.Close();
-        return {"failed",
-                "Could not start the H.264 encoder.",
-                true,
-                false,
-                true,
-                false,
-                "ENCODER_NOT_AVAILABLE",
-                error};
+        pacing_trace_.Finish(NowUs());
+        SetSessionError("ENCODER_NOT_AVAILABLE", "Could not start the H.264 encoder.", error);
+        return Snapshot();
       }
     } else {
       capture->Stop();
       transport_.Close();
-      return {"failed",
-              "Could not start the H.264 encoder.",
-              true,
-              false,
-              true,
-              false,
-              "ENCODER_NOT_AVAILABLE",
-              error};
+      pacing_trace_.Finish(NowUs());
+      SetSessionError("ENCODER_NOT_AVAILABLE", "Could not start the H.264 encoder.", error);
+      return Snapshot();
     }
   }
 
@@ -762,19 +763,53 @@ NativeSnapshot MirrorSession::Start(const StartSessionOptions& options) {
   return Snapshot();
 }
 bool MirrorSession::StartVideoEncoder(const VideoStreamConfig& config,
-                                      const DisplayCapture& capture,
+                                      DisplayCapture& capture,
+                                      const std::string& source_id,
                                       std::string* error) {
   if (RequestedEncoderMode() == EncoderMode::kSoftware) {
-    return encoder_.Start(config, error);
+    return encoder_.Start(config, error, capture.adapter_luid());
+  }
+  const auto mode = RequestedEncoderInputMode();
+  if (mode == EncoderInputMode::kCpu) {
+    return StartHardwareEncoderWorker(config, capture, {}, error);
   }
 
+  std::string gpu_error;
+  if (SUCCEEDED(capture.EnableGpuConversion(config.fps, &gpu_error)) &&
+      StartHardwareEncoderWorker(config, capture, {}, &gpu_error)) {
+    return true;
+  }
+  if (mode == EncoderInputMode::kGpuRequired) {
+    *error = std::move(gpu_error);
+    return false;
+  }
+  // No access units have reached the receiver. Reset capture timestamps, GPU
+  // resources and cadence before bringing up a fresh CPU-input stream.
+  if (!capture.Start(source_id, config.width, config.height, error)) {
+    *error = gpu_error + "; CPU capture startup: " + *error;
+    return false;
+  }
+  {
+    std::scoped_lock lock(status_mutex_);
+    cadence_limiter_.Reset();
+  }
+  if (!StartHardwareEncoderWorker(config, capture, gpu_error, error)) {
+    *error = gpu_error + "; CPU encoder startup: " + *error;
+    return false;
+  }
+  return true;
+}
+
+bool MirrorSession::StartHardwareEncoderWorker(
+    const VideoStreamConfig& config, DisplayCapture& capture,
+    const std::string& input_fallback_reason, std::string* error) {
   // Publish the initialized encoder before the worker starts consuming frames.
   // Keep activation, processing and shutdown in the same COM MTA.
   encoder_launch_.emplace();
   std::promise<std::pair<bool, std::string>> startup;
   auto ready = startup.get_future();
   encode_thread_ = std::thread(
-      [this, config, adapter = capture.adapter_luid(),
+      [this, config, &capture, adapter = capture.adapter_luid(), input_fallback_reason,
        launch = encoder_launch_->get_future(), startup = std::move(startup)]() mutable {
         const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(apartment)) {
@@ -783,9 +818,16 @@ bool MirrorSession::StartVideoEncoder(const VideoStreamConfig& config,
           return;
         }
         std::string reason;
-        const bool started = encoder_.Start(config, &reason, adapter);
+        std::vector<EncodedAccessUnit> startup_output;
+        auto* device = capture.gpu_device();
+        const bool started = encoder_.Start(config, &reason, adapter, device,
+                                            input_fallback_reason) &&
+            (!device || VerifyGpuInput(capture, &startup_output, &reason));
         startup.set_value({started, std::move(reason)});
         if (started && launch.get()) {
+          if (!startup_output.empty()) {
+            SendEncodedAccessUnits(startup_output, NowUs());
+          }
           EncodeLoop();
         }
         encoder_.Stop();
@@ -798,6 +840,31 @@ bool MirrorSession::StartVideoEncoder(const VideoStreamConfig& config,
     *error = std::move(reason);
   }
   return started;
+}
+
+bool MirrorSession::VerifyGpuInput(DisplayCapture& capture,
+                                   std::vector<EncodedAccessUnit>* output,
+                                   std::string* error) {
+  const auto admission = [this](std::uint64_t capture_us, std::uint64_t pts_us,
+                                bool source_pts_valid) {
+    return AdmitVideoFrame(capture_us, pts_us, source_pts_valid);
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  Nv12Frame frame;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (capture.CaptureNext(&frame, 20, admission, error)) {
+      if (!encoder_.Encode(frame, output, nullptr, nullptr, error)) {
+        return false;
+      }
+    } else if (!error->empty() || !encoder_.Poll(output, error)) {
+      return false;
+    }
+    if (!output->empty()) {
+      return true;
+    }
+  }
+  *error = "GPU H.264 startup produced no validated access unit (HRESULT 0x800705b4)";
+  return false;
 }
 
 void MirrorSession::ReleaseSessionResources() {
@@ -821,14 +888,13 @@ void MirrorSession::ReleaseSessionResources() {
     control_thread_.join();
   }
 
+  std::unique_ptr<DisplayCapture> capture;
   {
     std::scoped_lock lock(mutex_);
     last_source_id_.clear();
-    if (capture_) {
-      capture_->Stop();
-      capture_.reset();
-    }
+    capture = std::move(capture_);
   }
+  capture.reset();
   encoder_.Stop();
   transport_.Close();
   pacing_trace_.Finish(NowUs());
@@ -864,6 +930,26 @@ void MirrorSession::FailVideoEncoder(const std::string& error,
   SetSessionError("ENCODER_NOT_AVAILABLE", user_message, error);
 }
 
+bool MirrorSession::AdmitVideoFrame(std::uint64_t capture_us,
+                                    std::uint64_t source_pts_us,
+                                    bool source_pts_valid) {
+  std::scoped_lock status_lock(status_mutex_);
+  const auto decision = cadence_limiter_.Admit(
+      capture_us, source_pts_us, source_pts_valid);
+  cadence_skip_reason_ = CadenceSkipReasonText(decision.reason);
+  if (!decision.admitted) {
+    cadence_skipped_frames_.fetch_add(1);
+    RecordEvent(&cadence_dropped_events_us_, capture_us);
+    pacing_trace_.Record("cadenceSkip", capture_us);
+    return false;
+  }
+  pacing_trace_.Record("captureAdmission", capture_us,
+                       source_pts_valid ? static_cast<std::int64_t>(source_pts_us) : -1);
+  RecordEvent(&target_admission_events_us_, capture_us);
+  RecordEvent(&admitted_frame_events_us_, capture_us);
+  return true;
+}
+
 void MirrorSession::EncodeLoop() {
   Nv12Frame frame;
   while (running_) {
@@ -889,21 +975,7 @@ void MirrorSession::EncodeLoop() {
     auto should_convert = [this](std::uint64_t capture_us,
                                  std::uint64_t source_pts_us,
                                  bool source_pts_valid) {
-      std::scoped_lock status_lock(status_mutex_);
-      const auto decision = cadence_limiter_.Admit(
-          capture_us, source_pts_us, source_pts_valid);
-      cadence_skip_reason_ = CadenceSkipReasonText(decision.reason);
-      if (!decision.admitted) {
-        cadence_skipped_frames_.fetch_add(1);
-        RecordEvent(&cadence_dropped_events_us_, capture_us);
-        pacing_trace_.Record("cadenceSkip", capture_us);
-        return false;
-      }
-      pacing_trace_.Record("captureAdmission", capture_us,
-                           source_pts_valid ? static_cast<std::int64_t>(source_pts_us) : -1);
-      RecordEvent(&target_admission_events_us_, capture_us);
-      RecordEvent(&admitted_frame_events_us_, capture_us);
-      return true;
+      return AdmitVideoFrame(capture_us, source_pts_us, source_pts_valid);
     };
 
     std::string error;
@@ -966,7 +1038,7 @@ void MirrorSession::EncodeLoop() {
         capture_dropped_frames_.fetch_add(replaced);
       }
     }
-    if (frame.data.empty()) {
+    if (frame.data.empty() && !frame.gpu_surface) {
       encoder_input_dropped_frames_.fetch_add(1);
       pacing_trace_.Record("encoderDrop", NowUs(), frame.pts_us);
       continue;
@@ -1002,6 +1074,7 @@ void MirrorSession::EncodeLoop() {
       FailVideoEncoder(error);
       break;
     }
+    frame.gpu_surface.reset();
     if (encoder_backpressure_dropped) {
       encoder_backpressure_dropped_frames_.fetch_add(1);
       encoder_input_dropped_frames_.fetch_add(1);
@@ -1755,7 +1828,9 @@ bool MirrorSession::SendFirstAccessUnit(std::vector<std::uint8_t> packet,
 NativeSnapshot MirrorSession::Snapshot() {
   std::unique_lock status_lock(status_mutex_);
   auto snapshot = CurrentSnapshotLocked();
-  if (snapshot.error_code == "ENCODER_NOT_AVAILABLE" &&
+  const bool gpu_capture_failed = snapshot.error_code == "CAPTURE_SOURCE_GONE" &&
+      snapshot.video_input.dxgi_inputs_accepted > 0;
+  if ((snapshot.error_code == "ENCODER_NOT_AVAILABLE" || gpu_capture_failed) &&
       snapshot.selected_encoder_hardware && !running_ &&
       encode_thread_.joinable()) {
     status_lock.unlock();
@@ -2026,12 +2101,33 @@ snapshot.encoder_input_stride = latest_encoder_input_stride_;
       RollingFps(&stale_video_dropped_events_us_, now_us);
   const auto encoder_diagnostics = encoder_.diagnostics();
   snapshot.selected_encoder_name = encoder_diagnostics.selected_encoder_name;
-  snapshot.requested_encoder_mode = encoder_diagnostics.requested_encoder_mode;
+  snapshot.requested_encoder_mode = EncoderModeName(RequestedEncoderMode());
   snapshot.effective_encoder_mode =
       snapshot.encoder_ready ? encoder_diagnostics.effective_encoder_mode
                              : "unavailable";
   snapshot.encoder_fallback_reason = encoder_diagnostics.encoder_fallback_reason;
   snapshot.encoder_adapter = encoder_diagnostics.encoder_adapter;
+  auto& input = snapshot.video_input;
+  input.requested_mode = EncoderInputModeName(RequestedEncoderInputMode());
+  input.effective_mode = snapshot.encoder_ready
+      ? encoder_diagnostics.effective_input_mode : "unavailable";
+  input.fallback_reason = encoder_diagnostics.input_fallback_reason;
+  input.conversion_backend = input.effective_mode == "gpu"
+      ? "D3D11VideoProcessor BT.601 limited"
+      : (input.effective_mode == "cpu" ? "CPU BT.601 limited" : "unavailable");
+  input.capture_adapter = encoder_diagnostics.capture_adapter;
+  input.dxgi_inputs_accepted = capture_ready ? encoder_diagnostics.dxgi_inputs_accepted : 0;
+  input.cpu_nv12_sample_copies = encoder_diagnostics.cpu_nv12_sample_copies;
+  input.uncompressed_readbacks = capture_timing.uncompressed_readbacks;
+  input.cpu_color_conversions = capture_timing.cpu_color_conversions;
+  input.cpu_bgra_copies = capture_timing.cpu_bgra_copies;
+  input.gpu_copy_resource_calls = capture_timing.gpu_copy_resource_calls;
+  input.gpu_color_conversions = capture_timing.gpu_color_conversions;
+  input.gpu_pool_drops = capture_timing.gpu_pool_drops;
+  input.gpu_pool_peak = capture_timing.gpu_pool_peak;
+  input.gpu_pool_payload_bytes = capture_timing.gpu_pool_payload_bytes;
+  input.gpu_conversion_average_ms = capture_timing.gpu_conversion_average_ms;
+  input.gpu_fence_wait_average_ms = capture_timing.gpu_fence_wait_average_ms;
   snapshot.encoder_clsid = encoder_diagnostics.encoder_clsid;
   snapshot.verified_encoder_options = encoder_diagnostics.verified_encoder_options;
   snapshot.hardware_encode_p50_ms = encoder_diagnostics.hardware_encode_p50_ms;
@@ -2163,8 +2259,9 @@ snapshot.receiver_codec_configs_received = receiver_codec_configs_received_;
       encoder_diagnostics.process_output_duration_average_ms;
   snapshot.process_output_duration_p95_ms =
       encoder_diagnostics.process_output_duration_p95_ms;
-  snapshot.bgra_to_nv12_mode = "cpuBgraToNv12";
-  snapshot.gpu_readback_per_frame = true;
+  const bool gpu_input_active = input.effective_mode == "gpu";
+  snapshot.bgra_to_nv12_mode = gpu_input_active ? "d3d11VideoProcessor" : "cpuBgraToNv12";
+  snapshot.gpu_readback_per_frame = !gpu_input_active;
   snapshot.texture_reuse_enabled = true;
   snapshot.low_latency_options_applied =
       encoder_diagnostics.low_latency_options_applied;

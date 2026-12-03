@@ -87,7 +87,15 @@ if ($firstSnapshot -and $snapshot -and $firstSession -and $firstSession -ne 'una
     $firstSession -ceq $lastSession -and $firstSnapshot.appliedProfile -ceq $snapshot.appliedProfile) {
     $sampleSeconds = [Math]::Round(([DateTimeOffset]::Parse($snapshot.timestampUtc) -
         [DateTimeOffset]::Parse($firstSnapshot.timestampUtc)).TotalSeconds, 3)
-    if ($sampleSeconds -gt 0) { $deltas = Compare-SessionCounters $firstSnapshot $snapshot }
+    if ($sampleSeconds -gt 0) {
+        $deltas = Compare-SessionCounters $firstSnapshot $snapshot
+        $snapshot.metrics.effectiveEncodedVideoMbps = if ($deltas.encodedVideoBytes -is [long]) {
+            [math]::Round(8 * $deltas.encodedVideoBytes / ($sampleSeconds * 1e6), 3)
+        } else { 'unavailable' }
+        $snapshot.metrics.effectiveTransportedVideoMbps = if ($deltas.transportedVideoBytes -is [long]) {
+            [math]::Round(8 * $deltas.transportedVideoBytes / ($sampleSeconds * 1e6), 3)
+        } else { 'unavailable' }
+    }
 } elseif ($BoundaryDiagnostics) { $issues += 'Counter deltas require two valid snapshots from the same session and applied profile.' }
 $senderUsage = [ordered]@{ cpuPercentOneCore = 'unavailable'; workingSetBytes = 'unavailable' }
 if ($after) { $senderUsage.workingSetBytes = $after.WorkingSetBytes }

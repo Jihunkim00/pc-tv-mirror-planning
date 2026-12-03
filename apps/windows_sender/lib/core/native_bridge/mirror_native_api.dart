@@ -296,6 +296,7 @@ final class NativeSessionSnapshot {
     this.effectiveEncoderMode = 'unavailable',
     this.encoderFallbackReason = '',
     this.encoderAdapter = '',
+    this.videoInputDiagnostics = const {},
     this.encoderClsid = '',
     this.verifiedEncoderOptions = '',
     this.hardwareEncodeP50Ms = 0,
@@ -625,6 +626,7 @@ final class NativeSessionSnapshot {
   final String effectiveEncoderMode;
   final String encoderFallbackReason;
   final String encoderAdapter;
+  final Map<String, Object?> videoInputDiagnostics;
   final String encoderClsid;
   final String verifiedEncoderOptions;
   final double hardwareEncodeP50Ms;
@@ -803,6 +805,7 @@ final class NativeSessionSnapshot {
 
   factory NativeSessionSnapshot.fromJson(Map<String, Object?> json) {
     final errorCode = json['errorCode'];
+    final inputDiagnostics = json['videoInputDiagnostics'];
     return NativeSessionSnapshot(
       state: MirrorSessionState.fromWireName(_readString(json, 'state')),
       userMessage: _readString(json, 'userMessage'),
@@ -1145,6 +1148,11 @@ final class NativeSessionSnapshot {
       effectiveEncoderMode: _readOptionalString(json, 'effectiveEncoderMode'),
       encoderFallbackReason: _readOptionalString(json, 'encoderFallbackReason'),
       encoderAdapter: _readOptionalString(json, 'encoderAdapter'),
+      videoInputDiagnostics: {
+        if (inputDiagnostics is Map<Object?, Object?>)
+          for (final entry in inputDiagnostics.entries)
+            if (entry.key is String) (entry.key as String): entry.value,
+      },
       encoderClsid: _readOptionalString(json, 'encoderClsid'),
       verifiedEncoderOptions: _readOptionalString(json, 'verifiedEncoderOptions'),
       hardwareEncodeP50Ms: _readOptionalDouble(json, 'hardwareEncodeP50Ms'),

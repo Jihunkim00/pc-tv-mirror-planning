@@ -1,7 +1,9 @@
 #ifndef RUNNER_NATIVE_CAPTURE_DISPLAY_CAPTURE_H_
 #define RUNNER_NATIVE_CAPTURE_DISPLAY_CAPTURE_H_
 
+#include "native/capture/frame_arrival_callback.h"
 #include "native/capture/latest_frame_handoff.h"
+#include "native/video/gpu_nv12_converter.h"
 #include "native/video/video_types.h"
 
 #include <d3d11.h>
@@ -13,6 +15,7 @@
 #include <condition_variable>
 #include <functional>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -84,6 +87,16 @@ struct CapturePipelineTimingSnapshot {
   std::uint64_t callback_reentrant_count = 0;
   bool d3d_multithread_protection_enabled = false;
   std::string measured_delivery_bottleneck = "unknown";
+  std::uint64_t uncompressed_readbacks = 0;
+  std::uint64_t cpu_color_conversions = 0;
+  std::uint64_t cpu_bgra_copies = 0;
+  std::uint64_t gpu_copy_resource_calls = 0;
+  std::uint64_t gpu_color_conversions = 0;
+  std::uint64_t gpu_pool_drops = 0;
+  std::uint64_t gpu_pool_peak = 0;
+  std::uint64_t gpu_pool_payload_bytes = 0;
+  double gpu_conversion_average_ms = 0;
+  double gpu_fence_wait_average_ms = 0;
 };
 
 class FramePacingTrace;
@@ -114,6 +127,10 @@ class DisplayCapture {
   CapturePipelineTimingSnapshot timing_snapshot() const;
   void Stop();
   std::optional<LUID> adapter_luid() const;
+  HRESULT EnableGpuConversion(int fps, std::string* error);
+  ID3D11Device* gpu_device() const {
+    return gpu_converter_ ? d3d_device_.get() : nullptr;
+  }
 
  private:
   FramePacingTrace* const pacing_trace_;
@@ -124,6 +141,11 @@ class DisplayCapture {
     winrt::com_ptr<ID3D11Texture2D> texture{nullptr};
     Nv12Frame frame;
   };
+  struct PendingGpuFrame {
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame capture{nullptr};
+    Nv12Frame frame;
+    std::uint64_t submitted_us = 0;
+  };
 
   bool EnsureStagingTexture(UINT width, UINT height, std::string* error);
   bool EnsureOwnedTexture(std::size_t slot_index,
@@ -133,6 +155,12 @@ class DisplayCapture {
   void CaptureLoop();
   void ConversionLoop();
   void HandleFrameArrived();
+  bool QueueGpuConversion(
+      winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame capture_frame,
+      ID3D11Texture2D* texture, Nv12Frame frame);
+  bool CompleteGpuConversion();
+  void PublishFrame(Nv12Frame frame, std::uint64_t completed_us,
+                    std::optional<std::size_t> handoff_slot = std::nullopt);
   void PopulateFrameMetadata(
       const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame,
       std::uint64_t capture_callback_us,
@@ -156,6 +184,16 @@ class DisplayCapture {
   std::uint64_t fallback_stream_start_us_ = 0;
   winrt::com_ptr<ID3D11Device> d3d_device_;
   winrt::com_ptr<ID3D11DeviceContext> d3d_context_;
+  std::unique_ptr<GpuNv12Converter> gpu_converter_;
+  std::optional<PendingGpuFrame> pending_gpu_frame_;
+  std::atomic_uint64_t uncompressed_readbacks_{0};
+  std::atomic_uint64_t cpu_color_conversions_{0};
+  std::atomic_uint64_t gpu_copy_resource_calls_{0};
+  std::atomic_uint64_t gpu_color_conversions_{0};
+  std::atomic_uint64_t gpu_pool_drops_{0};
+  std::atomic_uint64_t gpu_pool_peak_{0};
+  std::atomic_uint64_t gpu_conversion_total_us_{0};
+  std::atomic_uint64_t gpu_fence_wait_total_us_{0};
   std::mutex d3d_mutex_;
   bool d3d_multithread_protection_enabled_ = false;
   winrt::com_ptr<ID3D11Texture2D> staging_texture_;
@@ -227,6 +265,7 @@ class DisplayCapture {
   winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool frame_pool_{
       nullptr};
   winrt::Windows::Graphics::Capture::GraphicsCaptureSession session_{nullptr};
+  std::shared_ptr<FrameArrivalCallback> frame_arrival_callback_;
   winrt::event_token frame_arrived_token_{};
 };
 

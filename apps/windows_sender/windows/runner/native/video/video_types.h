@@ -2,10 +2,13 @@
 #define RUNNER_NATIVE_VIDEO_VIDEO_TYPES_H_
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace pctv {
+
+struct GpuNv12Surface;
 
 struct VideoStreamConfig {
   int width = 1280;
@@ -47,6 +50,7 @@ struct Nv12Frame {
   std::uint32_t encoder_input_stride = 0;
   bool nv12_guard_corrupted = false;
   std::vector<std::uint8_t> data;
+  std::shared_ptr<const GpuNv12Surface> gpu_surface;
 
   std::size_t payload_size() const {
     return nv12_used_bytes == 0 ? data.size() : nv12_used_bytes;

@@ -56,11 +56,38 @@ adapter, CLSID, verified settings and fallback reason in both boundary diagnosti
 For an initialization fallback test, launch **auto** with the process environment
 variable **PCTV_MIRROR_TEST_FAIL_HARDWARE_ENCODER** set to **1**.
 
-The hardware path accepts CPU-backed NV12. Capture still copies the WGC texture
-to an owned texture and a staging resource, reads it back, and converts BGRA to
-NV12 on the CPU. Use GPU Video Encode counters to confirm hardware activity.
-The hardware latency percentiles measure accepted input to observed MFT output
-on the Sender clock.
+### Experimental Windows encoder input
+
+Set **PCTV_MIRROR_ENCODER_INPUT_MODE** before launching Sender or pass
+**-EncoderInputMode** to the smoke harness. **cpu** is the default for all
+encoder modes. It uses the existing WGC staging readback and CPU BGRA-to-NV12
+conversion. **gpu_auto** and **gpu_required** require **auto** or
+**hardware_required** encoding.
+
+- **gpu_auto** tries a D3D11 video processor and DXGI-backed NV12 samples on
+  the capture adapter. If startup produces no valid GPU-encoded access unit, it
+  restarts capture with CPU input and applies the requested encoder mode.
+- **gpu_required** reports the failing operation and HRESULT if this path
+  cannot start. In either GPU mode, a failure after streaming starts ends the
+  session so the next negotiation can start with fresh codec configuration.
+
+**PCTV_MIRROR_TEST_FAIL_GPU_INPUT=1** injects a GPU initialization failure.
+Copy diagnostics shows the requested and effective input modes, adapter LUIDs,
+accepted DXGI samples, application-level readbacks and copies, and NV12 pool
+occupancy. Pool bytes are the logical NV12 payload capacity. D3D11 driver
+allocation size, internal copies and encoder buffering are driver-dependent.
+The GPU timing measures wall-clock submission through fence completion.
+Hardware encoder latency measures accepted input through MFT output on the
+Sender clock.
+
+Compare **-EncoderMode hardware_required -EncoderInputMode cpu** with
+**-EncoderMode hardware_required -EncoderInputMode gpu_required** using the
+same release and Receiver APK. Use the same moving pattern, display and
+refresh rate, fullscreen Surface state, audio configuration and trace settings
+at each measurement boundary. **-FullscreenPattern** fills the selected
+**-PatternScreenIndex** display with the moving pattern, fine text and color
+bars for a controlled source. Set **-AdbForwardPort** to reuse a free host
+port across runs with **-Network AdbForward**.
 
 ### Frame pacing traces
 

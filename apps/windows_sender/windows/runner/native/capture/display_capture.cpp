@@ -31,6 +31,19 @@ std::string HResultText(const char* operation, HRESULT hr) {
   return stream.str();
 }
 
+template <typename CaptureObject>
+void CloseAfterFenceFailure(CaptureObject& object) {
+  const auto closing = std::exchange(object, nullptr);
+  if (closing) {
+    try {
+      closing.Close();
+    } catch (const winrt::hresult_error&) {
+      // The worker already reported the fence failure. Release this object
+      // and continue closing the rest of the old capture session.
+    }
+  }
+}
+
 std::uint8_t ClampByte(int value) {
   return static_cast<std::uint8_t>(std::clamp(value, 0, 255));
 }
@@ -191,8 +204,6 @@ DisplayCapture::DisplayCapture(FramePacingTrace* pacing_trace)
 }
 
 DisplayCapture::~DisplayCapture() {
-  first_system_relative_time_ns_.reset();
-  fallback_stream_start_us_ = NowUs();
   Stop();
   if (frame_event_ != nullptr) {
     CloseHandle(frame_event_);
@@ -205,6 +216,14 @@ bool DisplayCapture::Start(const std::string& source_id,
                            int target_height,
                            std::string* error) {
   Stop();
+  uncompressed_readbacks_ = 0;
+  cpu_color_conversions_ = 0;
+  gpu_copy_resource_calls_ = 0;
+  gpu_color_conversions_ = 0;
+  gpu_pool_drops_ = 0;
+  gpu_pool_peak_ = 0;
+  gpu_conversion_total_us_ = 0;
+  gpu_fence_wait_total_us_ = 0;
   first_system_relative_time_ns_.reset();
   wgc_pts_valid_ = true;
   fallback_stream_start_us_ = NowUs();
@@ -310,7 +329,7 @@ bool DisplayCapture::Start(const std::string& source_id,
   try {
     auto multithread = d3d_context_.as<ID3D11Multithread>();
     multithread->SetMultithreadProtected(TRUE);
-    d3d_multithread_protection_enabled_ = true;
+    d3d_multithread_protection_enabled_ = multithread->GetMultithreadProtected() != FALSE;
   } catch (...) {
     d3d_multithread_protection_enabled_ = false;
   }
@@ -333,9 +352,11 @@ bool DisplayCapture::Start(const std::string& source_id,
         interop_device_, DirectXPixelFormat::B8G8R8A8UIntNormalized,
         static_cast<int>(kHandoffSlotCount),
         item_.Size());
-    frame_arrived_token_ =
-        frame_pool_.FrameArrived([this](auto&&, auto&&) {
-          HandleFrameArrived();
+    frame_arrival_callback_ =
+        std::make_shared<FrameArrivalCallback>([this]() { HandleFrameArrived(); });
+    frame_arrived_token_ = frame_pool_.FrameArrived(
+        [callback = frame_arrival_callback_](auto&&, auto&&) {
+          callback->Invoke();
         });
     session_ = frame_pool_.CreateCaptureSession(item_);
     session_.StartCapture();
@@ -359,6 +380,39 @@ std::optional<LUID> DisplayCapture::adapter_luid() const {
   return std::nullopt;
 }
 
+HRESULT DisplayCapture::EnableGpuConversion(int fps, std::string* error) {
+  if (!item_ || !d3d_device_ || !d3d_multithread_protection_enabled_ ||
+      capture_thread_.joinable()) {
+    *error = HResultText("Configure shared WGC video device before capture workers",
+                         E_NOINTERFACE);
+    return E_NOINTERFACE;
+  }
+  wchar_t injected[2]{};
+  if (GetEnvironmentVariableW(L"PCTV_MIRROR_TEST_FAIL_GPU_INPUT", injected,
+                              ARRAYSIZE(injected)) == 1 && injected[0] == L'1') {
+    *error = HResultText("Injected GPU input initialization failure", E_FAIL);
+    return E_FAIL;
+  }
+  auto converter = std::make_unique<GpuNv12Converter>();
+  winrt::Windows::Graphics::SizeInt32 size{};
+  try {
+    size = item_.Size();
+  } catch (const winrt::hresult_error& failure) {
+    *error = HResultText("Read WGC source size for GPU conversion", failure.code());
+    return failure.code();
+  }
+  const char* operation = nullptr;
+  const HRESULT hr = converter->Start(
+      d3d_device_.get(), size.Width, size.Height, target_width_, target_height_,
+      fps, &operation);
+  if (FAILED(hr)) {
+    *error = HResultText(operation, hr);
+  } else {
+    gpu_converter_ = std::move(converter);
+  }
+  return hr;
+}
+
 bool DisplayCapture::CaptureNext(Nv12Frame* frame,
                                  int timeout_ms,
                                  std::string* error) {
@@ -374,7 +428,8 @@ bool DisplayCapture::CaptureNext(Nv12Frame* frame,
         return stop_requested_.load() || ready_frames_.Size() > 0 ||
                !worker_error_.empty();
       });
-  if (!ready || ready_frames_.Size() == 0) {
+  if (!ready || ready_frames_.Size() == 0 ||
+      (gpu_converter_ && !worker_error_.empty())) {
     if (!worker_error_.empty()) {
       *error = worker_error_;
     }
@@ -402,7 +457,9 @@ void DisplayCapture::StartWorkers() {
   }
   stop_requested_ = false;
   capture_thread_ = std::thread([this]() { CaptureLoop(); });
-  conversion_thread_ = std::thread([this]() { ConversionLoop(); });
+  if (!gpu_converter_) {
+    conversion_thread_ = std::thread([this]() { ConversionLoop(); });
+  }
 }
 
 void DisplayCapture::HandleFrameArrived() {
@@ -448,11 +505,28 @@ void DisplayCapture::CaptureLoop() {
   }
 
   while (!stop_requested_.load()) {
+    if (pending_gpu_frame_) {
+      try {
+        if (!CompleteGpuConversion()) {
+          break;
+        }
+      } catch (const winrt::hresult_error& failure) {
+        SetWorkerError(HResultText("Complete WGC GPU frame", failure.code()));
+        break;
+      }
+    }
     const auto wait_result = WaitForSingleObject(frame_event_, 100);
     if (stop_requested_.load()) {
       break;
     }
     if (wait_result == WAIT_TIMEOUT) {
+      if (gpu_converter_) {
+        const auto hr = d3d_device_->GetDeviceRemovedReason();
+        if (FAILED(hr)) {
+          SetWorkerError(HResultText("WGC D3D11 device removed", hr));
+          break;
+        }
+      }
       continue;
     }
     if (wait_result != WAIT_OBJECT_0) {
@@ -548,6 +622,20 @@ void DisplayCapture::CaptureLoop() {
       metadata.source_texture_height = desc.Height;
       metadata.source_texture_format = "BGRA8";
 
+      if (gpu_converter_) {
+        const auto content = capture_frame.ContentSize();
+        if (content.Width != static_cast<int>(desc.Width) ||
+            content.Height != static_cast<int>(desc.Height)) {
+          SetWorkerError(HResultText("WGC capture size changed", E_INVALIDARG));
+          break;
+        }
+        if (!QueueGpuConversion(std::move(capture_frame), texture.get(),
+                                std::move(metadata))) {
+          break;
+        }
+        continue;
+      }
+
       std::optional<std::size_t> slot_index;
       {
         std::scoped_lock lock(handoff_mutex_);
@@ -592,6 +680,7 @@ void DisplayCapture::CaptureLoop() {
         d3d_context_->CopyResource(handoff_slots_[*slot_index].texture.get(),
                                    texture.get());
       }
+      gpu_copy_resource_calls_.fetch_add(1, std::memory_order_relaxed);
       const auto copy_completed_us = NowUs();
       const auto copy_duration_ms =
           static_cast<double>(copy_completed_us - copy_started_us) / 1000.0;
@@ -626,6 +715,101 @@ void DisplayCapture::CaptureLoop() {
       break;
     }
   }
+}
+
+bool DisplayCapture::QueueGpuConversion(
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame capture_frame,
+    ID3D11Texture2D* texture, Nv12Frame frame) {
+  frame.convert_started_us = NowUs();
+  const char* operation = nullptr;
+  const HRESULT hr = gpu_converter_->Submit(texture, &frame.gpu_surface, &operation);
+  const auto submitted_us = NowUs();
+  if (frame.gpu_surface) {
+    const auto occupied = gpu_converter_->occupied();
+    gpu_pool_peak_.store(std::max<std::uint64_t>(
+        gpu_pool_peak_.load(std::memory_order_relaxed), occupied),
+        std::memory_order_relaxed);
+    pending_gpu_frame_.emplace(
+        PendingGpuFrame{std::move(capture_frame), std::move(frame), submitted_us});
+  }
+  if (FAILED(hr)) {
+    SetWorkerError(HResultText(operation, hr));
+    return false;
+  }
+  if (hr == S_FALSE) {
+    capture_frame.Close();
+    gpu_pool_drops_.fetch_add(1, std::memory_order_relaxed);
+    if (pacing_trace_ && pacing_trace_->enabled()) {
+      pacing_trace_->Record("gpuPoolDrop", submitted_us, frame.pts_us);
+    }
+    return true;
+  }
+  {
+    std::scoped_lock lock(handoff_mutex_);
+    ++worker_frames_accepted_;
+    latest_frame_capture_us_ = pending_gpu_frame_->frame.capture_callback_us;
+  }
+  return true;
+}
+
+bool DisplayCapture::CompleteGpuConversion() {
+  // Only the producer waits. WGC can fill its other slots and the encoder can
+  // consume completed NV12 surfaces while this fence is outstanding.
+  const DWORD wait = WaitForSingleObject(gpu_converter_->completion_event(), 250);
+  const DWORD wait_error = wait == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+  HRESULT hr = gpu_converter_->Completion();
+  if (hr != S_OK || wait == WAIT_FAILED) {
+    if (SUCCEEDED(hr)) {
+      hr = HRESULT_FROM_WIN32(wait == WAIT_FAILED ? wait_error : WAIT_TIMEOUT);
+    }
+    SetWorkerError(HResultText("GPU NV12 conversion fence", hr));
+    return false;
+  }
+  const auto completed_us = NowUs();
+  auto pending = std::move(*pending_gpu_frame_);
+  pending_gpu_frame_.reset();
+  pending.capture.Close();
+  auto& frame = pending.frame;
+  frame.converted_us = completed_us;
+  frame.convert_duration_us = completed_us - frame.convert_started_us;
+  const auto fence_wait_us = completed_us - pending.submitted_us;
+  gpu_conversion_total_us_.fetch_add(frame.convert_duration_us, std::memory_order_relaxed);
+  gpu_fence_wait_total_us_.fetch_add(fence_wait_us, std::memory_order_relaxed);
+  gpu_color_conversions_.fetch_add(1, std::memory_order_relaxed);
+  if (pacing_trace_ && pacing_trace_->enabled()) {
+    pacing_trace_->Record("gpuConversion", completed_us, frame.pts_us,
+                          static_cast<int>(gpu_converter_->occupied()),
+                          frame.convert_duration_us);
+    pacing_trace_->Record("gpuFenceWait", completed_us, frame.pts_us, -1,
+                          fence_wait_us);
+  }
+  RecordDuration(&frame_held_samples_, completed_us,
+                 static_cast<double>(completed_us - frame.capture_callback_us) / 1000.0);
+  PublishFrame(std::move(frame), completed_us);
+  return true;
+}
+
+void DisplayCapture::PublishFrame(Nv12Frame frame, std::uint64_t completed_us,
+                                  std::optional<std::size_t> handoff_slot) {
+  {
+    std::scoped_lock lock(handoff_mutex_);
+    if (handoff_slot) {
+      handoff_pool_.Release(*handoff_slot);
+    }
+    const auto dropped = ready_frames_.Push(std::move(frame));
+    if (dropped > 0) {
+      ++worker_frame_drop_count_;
+    }
+    if (pacing_trace_ && pacing_trace_->enabled()) {
+      pacing_trace_->Record("captureReadyQueue", completed_us, -1,
+                            static_cast<int>(ready_frames_.Size()));
+      if (dropped > 0) {
+        pacing_trace_->Record("captureReadyQueueOverflow", completed_us, -1, -1, dropped);
+      }
+    }
+    ++worker_frames_processed_;
+  }
+  ready_available_.notify_one();
 }
 
 void DisplayCapture::ConversionLoop() {
@@ -687,6 +871,7 @@ void DisplayCapture::ConversionLoop() {
           1000.0;
       const auto copy_started_us = d3d_lock_acquired_us;
       d3d_context_->CopyResource(staging_texture_.get(), owned_texture.get());
+      gpu_copy_resource_calls_.fetch_add(1, std::memory_order_relaxed);
       const auto copy_completed_us = NowUs();
       worker_copy_resource_ms =
           static_cast<double>(copy_completed_us - copy_started_us) / 1000.0;
@@ -702,6 +887,7 @@ void DisplayCapture::ConversionLoop() {
         error = HResultText("ID3D11DeviceContext::Map", hr);
       } else {
         map_succeeded = true;
+        uncompressed_readbacks_.fetch_add(1, std::memory_order_relaxed);
         row_pitch = mapped.RowPitch;
         bgra_buffer.resize(static_cast<std::size_t>(row_pitch) *
                            frame.source_texture_height);
@@ -748,6 +934,7 @@ void DisplayCapture::ConversionLoop() {
     const auto bgra_to_nv12_started_us = frame.convert_started_us;
     ConvertMappedBgraToNv12(cpu_mapped, frame.source_texture_width,
                             frame.source_texture_height, &frame);
+    cpu_color_conversions_.fetch_add(1, std::memory_order_relaxed);
     frame.converted_us = NowUs();
     const auto bgra_to_nv12_duration_ms =
         static_cast<double>(frame.converted_us - bgra_to_nv12_started_us) /
@@ -770,24 +957,7 @@ void DisplayCapture::ConversionLoop() {
                    static_cast<double>(processing_completed_us -
                                        processing_started_us) /
                        1000.0);
-    {
-      std::scoped_lock lock(handoff_mutex_);
-      handoff_pool_.Release(slot_index);
-      const auto dropped = ready_frames_.Push(std::move(frame));
-      if (dropped > 0) {
-        ++worker_frame_drop_count_;
-      }
-      if (pacing_trace_ && pacing_trace_->enabled()) {
-        pacing_trace_->Record("captureReadyQueue", processing_completed_us, -1,
-                             static_cast<int>(ready_frames_.Size()));
-        if (dropped > 0) {
-          pacing_trace_->Record("captureReadyQueueOverflow",
-                                processing_completed_us, -1, -1, dropped);
-        }
-      }
-      ++worker_frames_processed_;
-    }
-    ready_available_.notify_one();
+    PublishFrame(std::move(frame), processing_completed_us, slot_index);
   }
 }
 
@@ -884,6 +1054,10 @@ void DisplayCapture::Stop() {
     frame_pool_.FrameArrived(frame_arrived_token_);
     frame_arrived_token_ = {};
   }
+  if (frame_arrival_callback_) {
+    frame_arrival_callback_->Disconnect();
+    frame_arrival_callback_.reset();
+  }
   work_available_.notify_all();
   ready_available_.notify_all();
 
@@ -894,11 +1068,23 @@ void DisplayCapture::Stop() {
     conversion_thread_.join();
   }
 
+  if (pending_gpu_frame_) {
+    // The worker may have been stopped between submit and completion. On a
+    // fence failure or a hang, shut down WGC before releasing the held frame
+    // so it cannot recycle the source into another frame.
+    WaitForSingleObject(gpu_converter_->completion_event(), 250);
+    if (gpu_converter_->Completion() != S_OK) {
+      CloseAfterFenceFailure(session_);
+      CloseAfterFenceFailure(frame_pool_);
+    }
+    pending_gpu_frame_.reset();
+  }
   session_ = nullptr;
   frame_pool_ = nullptr;
   item_ = nullptr;
   interop_device_ = nullptr;
   staging_texture_ = nullptr;
+  gpu_converter_.reset();
   d3d_context_ = nullptr;
   d3d_device_ = nullptr;
   staging_width_ = 0;
@@ -1089,6 +1275,24 @@ CapturePipelineTimingSnapshot DisplayCapture::timing_snapshot() const {
   std::scoped_lock timing_lock(timing_mutex_);
   const auto now_us = NowUs();
   CapturePipelineTimingSnapshot snapshot;
+  snapshot.uncompressed_readbacks = uncompressed_readbacks_.load(std::memory_order_relaxed);
+  snapshot.cpu_bgra_copies = snapshot.uncompressed_readbacks;
+  snapshot.cpu_color_conversions = cpu_color_conversions_.load(std::memory_order_relaxed);
+  snapshot.gpu_copy_resource_calls = gpu_copy_resource_calls_.load(std::memory_order_relaxed);
+  snapshot.gpu_color_conversions = gpu_color_conversions_.load(std::memory_order_relaxed);
+  snapshot.gpu_pool_drops = gpu_pool_drops_.load(std::memory_order_relaxed);
+  snapshot.gpu_pool_peak = gpu_pool_peak_.load(std::memory_order_relaxed);
+  if (gpu_converter_) {
+    snapshot.gpu_pool_payload_bytes = GpuNv12Converter::kPoolSize *
+        static_cast<std::uint64_t>(target_width_) * target_height_ * 3 / 2;
+  }
+  if (snapshot.gpu_color_conversions > 0) {
+    const auto scale = 1000.0 * snapshot.gpu_color_conversions;
+    snapshot.gpu_conversion_average_ms =
+        gpu_conversion_total_us_.load(std::memory_order_relaxed) / scale;
+    snapshot.gpu_fence_wait_average_ms =
+        gpu_fence_wait_total_us_.load(std::memory_order_relaxed) / scale;
+  }
   snapshot.frame_pool_api = "CreateFreeThreaded";
   snapshot.frame_pool_buffer_count = static_cast<int>(kHandoffSlotCount);
   snapshot.frame_arrived_callback_fps =

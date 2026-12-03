@@ -1,6 +1,11 @@
+#include "native/capture/frame_arrival_callback.h"
 #include "native/capture/latest_frame_handoff.h"
 
 #include <cassert>
+#include <chrono>
+#include <future>
+#include <iostream>
+#include <memory>
 #include <string>
 
 namespace {
@@ -60,10 +65,47 @@ void TestCaptureFrameSlotPool() {
   assert(pool.queue_depth() == 0);
 }
 
+bool TestLateFrameArrival() {
+  using namespace std::chrono_literals;
+  std::promise<void> entered;
+  std::promise<void> release;
+  std::promise<void> disconnect_started;
+  auto release_signal = release.get_future();
+  int calls = 0;
+  auto registration = std::make_shared<pctv::FrameArrivalCallback>([&]() {
+    ++calls;
+    if (calls == 1) {
+      entered.set_value();
+      release_signal.wait();
+    }
+  });
+
+  // Simulate a queued delegate that keeps the registration alive after Stop.
+  auto late_delegate = [registration]() { registration->Invoke(); };
+  auto active_call = std::async(std::launch::async, late_delegate);
+  entered.get_future().wait();
+  auto disconnect = std::async(std::launch::async, [&]() {
+    disconnect_started.set_value();
+    registration->Disconnect();
+  });
+  disconnect_started.get_future().wait();
+  const bool waited_for_callback = disconnect.wait_for(20ms) == std::future_status::timeout;
+  release.set_value();
+  active_call.get();
+  disconnect.get();
+  registration.reset();
+  late_delegate();
+  return waited_for_callback && calls == 1;
+}
+
 }  // namespace
 
 int main() {
   TestLatestFrameHandoff();
   TestCaptureFrameSlotPool();
+  if (!TestLateFrameArrival()) {
+    std::cerr << "A late WGC callback reached capture after disconnect\n";
+    return 1;
+  }
   return 0;
 }

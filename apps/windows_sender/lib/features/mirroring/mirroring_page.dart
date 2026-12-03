@@ -846,7 +846,7 @@ class _SenderCounters extends StatelessWidget {
                 _MetricRow(
                   label: l10n.readbackReuse,
                   value:
-                      '${snapshot.gpuReadbackPerFrame ? l10n.valueReadback : l10n.valueZeroCopy}, '
+                      '${snapshot.gpuReadbackPerFrame ? l10n.valueReadback : 'D3D11 Video Processor'}, '
                       '${snapshot.textureReuseEnabled ? l10n.valueReuse : l10n.valueAllocate}',
                 ),
                 _MetricRow(

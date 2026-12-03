@@ -23,6 +23,17 @@ decoderOutputReleased total/immediate/scheduled: 4 / 4 / 0
 encoder: Example Encoder
 requestedEncoderMode: auto
 effectiveEncoderMode: hardware
+requestedEncoderInputMode: gpu_required
+effectiveEncoderInputMode: gpu
+gpuBackedSamples: true
+dxgiInputsAccepted: 24
+uncompressedReadbacks: 0
+cpuColorConversions: 0
+gpuPoolPeak: 4
+gpuFenceWaitAverageMs: 0.235
+bitrateKbps: 8000
+keyframeIntervalFrames/lastIntervalFramesMs: 24 / 24 / 1000
+encoded/transported AU bytes: 393795 / 393795
 encoderAdapter: Example Adapter
 encoderClsid: {01234567-89AB-CDEF-0123-456789ABCDEF}
 encoderVerifiedOptions: requested GOP, CBR
@@ -48,6 +59,15 @@ if ($sample.requestedEncoderMode -ne 'auto' -or $sample.effectiveEncoderMode -ne
     $sample.metrics.hardwareEncodeP50Ms -ne 2.0 -or $sample.metrics.hardwareEncodeP95Ms -ne 3.0 -or
     $sample.metrics.hardwareEncodeP99Ms -ne 5.0) {
     throw 'Encoder mode, hardware identity, queue depth, or latency was parsed incorrectly.'
+}
+if ($sample.requestedEncoderInputMode -ne 'gpu_required' -or
+    $sample.effectiveEncoderInputMode -ne 'gpu' -or $sample.gpuBackedSamples -ne $true -or
+    $sample.counters.dxgiInputsAccepted -ne 24 -or $sample.counters.uncompressedReadbacks -ne 0 -or
+    $sample.counters.cpuColorConversions -ne 0 -or $sample.metrics.gpuPoolPeak -ne 4 -or
+    $sample.metrics.gpuFenceWaitAverageMs -ne 0.235 -or
+    $sample.metrics.targetBitrateKbps -ne 8000 -or $sample.metrics.keyframeIntervalFrames -ne 24 -or
+    $sample.counters.encodedVideoBytes -ne 393795 -or $sample.counters.transportedVideoBytes -ne 393795) {
+    throw 'GPU pipeline mode, counters or latency were parsed incorrectly.'
 }
 $malformed = $fixture.Replace('23.7 / 23.6 / 23.5','23.7')
 $partial = Convert-SenderDiagnostics $malformed $start $end 'Cinema1080p24'
