@@ -285,6 +285,10 @@ private class StageOneReceiverServer(
     private var resumeCommandPending = false
 
     private val socketWriteLock = java.lang.Object()
+    private val videoSessionLock = Any()
+    // A restarted listener waits for the old client to finish shared session cleanup.
+    // The UI thread only takes videoSessionLock and can close the old socket immediately.
+    private val clientProcessingLock = Any()
     private val nextCommandId = AtomicLong(1)
 
     private val bytesReceived = AtomicLong(0)
@@ -338,7 +342,10 @@ private class StageOneReceiverServer(
     }
 
     fun stop(): Map<String, Any> {
-        running = false
+        synchronized(videoSessionLock) {
+            running = false
+            decoder.releaseCodec()
+        }
         stopStatsThread()
         closeQuietly(clientSocket)
         closeQuietly(serverSocket)
@@ -349,7 +356,6 @@ private class StageOneReceiverServer(
         playbackState = "disconnected"
         pauseCommandPending = false
         resumeCommandPending = false
-        decoder.releaseCodec()
         audioDecoder.release()
         lastPacketError = null
         lastErrorCode = null
@@ -425,44 +431,77 @@ private class StageOneReceiverServer(
         }
     }
 
-    fun onVideoLayout(metrics: VideoLayoutMetrics) {
-        decoder.updateVideoLayout(metrics)
+    fun openSurfaceOwner(viewId: Int): SurfaceOwner<Surface> = decoder.openSurfaceOwner(viewId)
+
+    fun onVideoLayout(owner: SurfaceOwner<Surface>, metrics: VideoLayoutMetrics) {
+        decoder.updateVideoLayout(owner, metrics)
     }
 
-    fun onDisplayMetrics(value: DisplayMetricsSnapshot?) {
-        decoder.updateDisplayMetrics(value)
+    fun onDisplayMetrics(owner: SurfaceOwner<Surface>, value: DisplayMetricsSnapshot?) {
+        decoder.updateDisplayMetrics(owner, value)
     }
 
     fun onSurfaceCreated(
+        owner: SurfaceOwner<Surface>,
         surface: Surface,
         width: Int,
         height: Int,
         zOrderMode: String,
         firstSurfaceTestDrawSucceeded: Boolean,
-    ) {
+    ): SurfaceRegistration<Surface>? =
         decoder.onSurfaceCreated(
+            owner,
             surface,
             width,
             height,
             zOrderMode,
             firstSurfaceTestDrawSucceeded,
         )
+    fun onSurfaceChanged(registration: SurfaceRegistration<Surface>?, width: Int, height: Int) {
+        decoder.onSurfaceChanged(registration, width, height)
     }
 
-    fun onSurfaceChanged(surface: Surface, width: Int, height: Int) {
-        decoder.onSurfaceChanged(surface, width, height)
+    fun onSurfaceDestroyed(registration: SurfaceRegistration<Surface>?) {
+        decoder.onSurfaceDestroyed(registration)
     }
 
-    fun onSurfaceDestroyed(surface: Surface) {
-        decoder.onSurfaceDestroyed(surface)
+    fun onSurfaceOwnerDisposed(owner: SurfaceOwner<Surface>) {
+        decoder.onSurfaceOwnerDisposed(owner)
     }
 
     private fun acceptLoop(socket: ServerSocket) {
-        while (running) {
+        while (running && serverSocket === socket) {
             try {
                 val client = socket.accept()
-                closeQuietly(clientSocket)
-                clientSocket = client
+                synchronized(clientProcessingLock) {
+                    val decoderSession = synchronized(videoSessionLock) {
+                        if (!running || serverSocket !== socket) null else {
+                            clientSocket = client
+                            decoder.startSession()
+                        }
+                    }
+                    if (decoderSession == null) {
+                        closeQuietly(client)
+                    } else {
+                        runClientSession(client, decoderSession)
+                    }
+                }
+            } catch (error: SocketException) {
+                if (running && serverSocket === socket) {
+                    recordPacketError(error.message ?: "Receiver socket accept failed.")
+                }
+            } catch (error: IOException) {
+                if (running && serverSocket === socket) {
+                    recordPacketError(error.message ?: "Receiver accept loop failed.")
+                }
+            }
+        }
+    }
+
+    private fun runClientSession(client: Socket, decoderSession: Long) {
+        try {
+            synchronized(videoSessionLock) {
+                if (!running || clientSocket !== client) return
                 clientConnected = true
                 connectionId += 1
                 receiverSessionGeneration += 1
@@ -470,39 +509,33 @@ private class StageOneReceiverServer(
                 playbackState = "connecting"
                 pauseCommandPending = false
                 resumeCommandPending = false
-                try {
-                    handleClient(client)
-                } finally {
-                    decoder.releaseCodec()
-                    audioDecoder.shutdownAudioSession(
-                        reason = "sender socket disconnected generation=$receiverSessionGeneration",
-                    )
+            }
+            handleClient(client, decoderSession)
+        } finally {
+            closeQuietly(client)
+            synchronized(videoSessionLock) {
+                decoder.releaseCodec(decoderSession)
+                audioDecoder.shutdownAudioSession(
+                    reason = "sender socket disconnected generation=$receiverSessionGeneration",
+                )
+                if (clientSocket === client) {
                     clientConnected = false
                     clientSocket = null
                     currentSessionId = ""
                     pauseCommandPending = false
                     resumeCommandPending = false
-                    if (running) {
-                        playbackState = "disconnected"
-                    }
-                }
-            } catch (error: SocketException) {
-                if (running) {
-                    recordPacketError(error.message ?: "Receiver socket accept failed.")
-                }
-            } catch (error: IOException) {
-                if (running) {
-                    recordPacketError(error.message ?: "Receiver accept loop failed.")
+                    playbackState = "disconnected"
                 }
             }
         }
     }
 
-    private fun handleClient(client: Socket) {
+    private fun handleClient(client: Socket, decoderSession: Long) {
         client.use { socket ->
             socket.tcpNoDelay = true
             val input = socket.getInputStream()
             val request = readUtf8Line(input, 64 * 1024)
+            if (!running || clientSocket !== socket) return
             val controlRequest = try {
                 parseControlRequest(request)
             } catch (error: IllegalArgumentException) {
@@ -512,7 +545,7 @@ private class StageOneReceiverServer(
             currentSessionId = controlRequest.sessionId
 
             if (controlRequest.type == ControlRequestType.STREAM_STOP) {
-                decoder.releaseCodec()
+                decoder.releaseCodec(decoderSession)
                 audioDecoder.shutdownAudioSession(
                     reason = "sender stream.stop generation=$receiverSessionGeneration",
                     queueClearedOnReconnect = true,
@@ -534,7 +567,7 @@ private class StageOneReceiverServer(
             pacingTrace.start(elapsedRealtimeUs())
             startStatsThread(socket)
             try {
-                readVideoPackets(input)
+                readVideoPackets(input, decoderSession)
             } finally {
                 stopStatsThread()
                 pacingTrace.finish(elapsedRealtimeUs())
@@ -657,8 +690,8 @@ private class StageOneReceiverServer(
             .put("decoderSurfaceWidth", snapshot.surfaceWidth)
             .put("decoderSurfaceHeight", snapshot.surfaceHeight)
     }
-    private fun readVideoPackets(input: InputStream) {
-        while (running) {
+    private fun readVideoPackets(input: InputStream, decoderSession: Long) {
+        while (running && decoder.isSessionActive(decoderSession)) {
             val readStartedUs = if (pacingTrace.enabled) elapsedRealtimeUs() else -1
             val message = try {
                 readWireMessage(input) ?: break
@@ -701,7 +734,7 @@ private class StageOneReceiverServer(
                             "PC_TV_MIRROR",
                             "Received H.264 config SPS=${config.sps.size} PPS=${config.pps.size}",
                         )
-                        decoder.configure(config)
+                        decoder.configure(decoderSession, config)
                         if (playbackState != "paused") {
                             playbackState = "waitingForKeyFrame"
                         }
@@ -719,20 +752,21 @@ private class StageOneReceiverServer(
                     }
                     val arrivalUs = elapsedRealtimeUs()
                     val queued = decoder.queueAccessUnit(
+                        decoderSession,
                         packet.payload,
                         packet.ptsUs,
                         packet.sequenceNumber,
                         packet.isKeyFrame,
                         arrivalUs,
                     )
-                    if (!queued) {
+                    if (!queued && packet.isKeyFrame) {
                         Log.w("PC_TV_MIRROR", "Dropped access unit ${packet.sequenceNumber}")
-                    } else if (packet.isKeyFrame && playbackState != "paused") {
+                    } else if (queued && packet.isKeyFrame && playbackState != "paused") {
                         playbackState = "streaming"
                     }
                 }
                 VideoPacketType.END_OF_STREAM -> {
-                    decoder.releaseCodec()
+                    decoder.releaseCodec(decoderSession)
                     break
                 }
                 VideoPacketType.AUDIO_CONFIG -> {
@@ -828,7 +862,7 @@ private class StageOneReceiverServer(
             playbackState == "resuming" -> "resuming"
             !clientConnected -> "listening"
             !decoderSnapshot.surfaceIsValid -> "waitingForSurface"
-            decoderSnapshot.releasedToSurfaceFrames >= 1 -> "streaming"
+            decoderSnapshot.outputReleasedForCurrentCodec -> "streaming"
             else -> "waitingForKeyFrame"
         }
         val activeUserMessage = userMessage ?: when (activeState) {
@@ -959,6 +993,7 @@ private class StageOneReceiverServer(
             "surfaceIsValid" to decoderSnapshot.surfaceIsValid,
             "surfaceWidth" to decoderSnapshot.surfaceWidth,
             "surfaceHeight" to decoderSnapshot.surfaceHeight,
+            "surfaceLifecycle" to decoderSnapshot.surfaceLifecycle,
             "zOrderMode" to decoderSnapshot.zOrderMode,
             "firstSurfaceTestDrawSucceeded" to
                 decoderSnapshot.firstSurfaceTestDrawSucceeded,
@@ -1096,8 +1131,6 @@ private class StageOneReceiverServer(
         currentSessionId = ""
         lastPacketError = null
         lastErrorCode = null
-        decoder.releaseCodec()
-        decoder.resetDiagnostics()
         audioDecoder.shutdownAudioSession(
             reason = reason,
             queueClearedOnReconnect = true,
@@ -1181,6 +1214,8 @@ private data class DecoderSnapshot(
     val surfaceIsValid: Boolean,
     val surfaceWidth: Int,
     val surfaceHeight: Int,
+    val surfaceLifecycle: Map<String, Any>,
+    val outputReleasedForCurrentCodec: Boolean,
     val zOrderMode: String,
     val firstSurfaceTestDrawSucceeded: Boolean,
     val sourceWidth: Int,
@@ -2120,14 +2155,18 @@ private class StageOneVideoDecoder(
     private val pacingTrace: FramePacingTrace,
 ) {
     private val lock = java.lang.Object()
-    private var surface: Surface? = null
-    private var surfaceId: Int? = null
-    private var surfaceGeneration = 0L
+    private val surfaces = ReceiverSurfaceLifecycle<Surface>()
+    private var configurePending = false
+    private var handoff: SurfaceHandoffTiming? = null
+    private var handoffCount = 0L
+    private var recoveredHandoffs = 0L
+    private var rejectedCodecCallbacks = 0L
+    private var handoffFailure: String? = null
+    private var outputReleasedForCurrentCodec = false
     private var codec: MediaCodec? = null
     private var config: H264StreamConfig? = null
     private var configFingerprint: H264ConfigFingerprint? = null
     private var configuredFingerprint: H264ConfigFingerprint? = null
-    private var codecSurfaceId: Int? = null
     private var paused = false
     private val accessUnitQueue = DecoderAccessUnitQueue<QueuedAccessUnit>(
         MAX_ACCESS_UNIT_QUEUE_DEPTH,
@@ -2179,8 +2218,6 @@ private class StageOneVideoDecoder(
     private var surfaceCreatedCount = 0L
     private var surfaceChangedCount = 0L
     private var surfaceDestroyedCount = 0L
-    private var surfaceWidth = 0
-    private var surfaceHeight = 0
     private var zOrderMode = SurfaceZOrderMode.ON_TOP.wireName
     private var firstSurfaceTestDrawSucceeded = false
     private var layoutMetrics = VideoLayoutMetrics(
@@ -2253,7 +2290,7 @@ private class StageOneVideoDecoder(
     }
 
     val hasSurface: Boolean
-        get() = synchronized(lock) { surface?.isValid == true }
+        get() = synchronized(lock) { surfaces.active?.surface?.isValid == true }
 
     fun snapshot(): DecoderSnapshot {
         return synchronized(lock) {
@@ -2334,9 +2371,11 @@ private class StageOneVideoDecoder(
                 surfaceCreatedCount = surfaceCreatedCount,
                 surfaceChangedCount = surfaceChangedCount,
                 surfaceDestroyedCount = surfaceDestroyedCount,
-                surfaceIsValid = surface?.isValid == true,
-                surfaceWidth = surfaceWidth,
-                surfaceHeight = surfaceHeight,
+                surfaceIsValid = surfaces.active?.surface?.isValid == true,
+                surfaceWidth = surfaces.active?.width ?: 0,
+                surfaceHeight = surfaces.active?.height ?: 0,
+                surfaceLifecycle = surfaceLifecycleDiagnosticsLocked(),
+                outputReleasedForCurrentCodec = outputReleasedForCurrentCodec,
                 zOrderMode = zOrderMode,
                 firstSurfaceTestDrawSucceeded = firstSurfaceTestDrawSucceeded,
                 sourceWidth = layoutMetrics.sourceWidth,
@@ -2487,23 +2526,45 @@ private class StageOneVideoDecoder(
             paused = false
             lastDecoderError = null
             needsKeyFrame = true
+            handoff = null
+            handoffFailure = null
+            configurePending = false
+            surfaces.clearConfigurationFailure()
             config = null
             configFingerprint = null
             configuredFingerprint = null
-            codecSurfaceId = null
             lock.notifyAll()
         }
     }
 
-    fun updateVideoLayout(metrics: VideoLayoutMetrics) {
+    private fun surfaceLifecycleDiagnosticsLocked(): Map<String, Any> = buildMap {
+        surfaces.active?.let {
+            put("activeOwner", it.owner.viewId)
+            put("surfaceGeneration", it.generation)
+        }
+        surfaces.intendedOwner?.let { put("intendedOwner", it.viewId) }
+        surfaces.codecBinding?.let { put("codecSurfaceGeneration", it.target.surfaceGeneration) }
+        put("handoffs", handoffCount)
+        put("recoveredHandoffs", recoveredHandoffs)
+        put("staleCallbacks", surfaces.staleCallbacks)
+        put("duplicateCallbacks", surfaces.duplicateCallbacks)
+        put("ownerDisposals", surfaces.ownerDisposals)
+        put("rejectedCodecCallbacks", rejectedCodecCallbacks)
+        put("codecCreates", codecCreateCount)
+        put("codecReleases", codecReleaseCount)
+        handoffFailure?.let { put("failure", it) }
+        handoff?.let { putAll(it.diagnostics()) }
+    }
+
+    fun updateVideoLayout(owner: SurfaceOwner<Surface>, metrics: VideoLayoutMetrics) {
         synchronized(lock) {
-            layoutMetrics = metrics
+            if (surfaces.intendedOwner === owner) layoutMetrics = metrics
         }
     }
 
-    fun updateDisplayMetrics(value: DisplayMetricsSnapshot?) {
+    fun updateDisplayMetrics(owner: SurfaceOwner<Surface>, value: DisplayMetricsSnapshot?) {
         synchronized(lock) {
-            displayMetrics = value
+            if (surfaces.intendedOwner === owner) displayMetrics = value
         }
     }
 
@@ -2519,14 +2580,18 @@ private class StageOneVideoDecoder(
         }
     }
 
-    private fun registerCodecRenderListenerLocked(activeCodec: MediaCodec) {
+    private fun registerCodecRenderListenerLocked(activeCodec: MediaCodec, binding: DecoderSurfaceBinding) {
         try {
             activeCodec.setOnFrameRenderedListener(
                 MediaCodec.OnFrameRenderedListener { renderedCodec, ptsUs, nanoTime ->
                     val observedUs = if (pacingTrace.enabled) elapsedRealtimeUs() else -1
                     val delayUs = if (observedUs >= 0) (System.nanoTime() - nanoTime) / 1_000L else -1
                     synchronized(lock) {
-                        if (observedUs >= 0 && renderedCodec === codec) {
+                        if (renderedCodec !== codec || !surfaces.acceptsCallback(binding)) {
+                            rejectedCodecCallbacks++
+                            return@OnFrameRenderedListener
+                        }
+                        if (observedUs >= 0) {
                             pacingTrace.record("renderCallback", observedUs, ptsUs, value = delayUs)
                             if (delayUs >= 0 && delayUs <= observedUs) {
                                 pacingTrace.record("codecRenderTime", observedUs - delayUs, ptsUs)
@@ -2580,100 +2645,103 @@ private class StageOneVideoDecoder(
         }
     }
 
+    fun openSurfaceOwner(viewId: Int): SurfaceOwner<Surface> = synchronized(lock) {
+        val previousOwner = surfaces.intendedOwner
+        val owner = surfaces.openOwner(viewId)
+        if (owner === surfaces.intendedOwner && owner !== previousOwner && surfaces.active != null) {
+            beginSurfaceHandoffLocked(elapsedRealtimeUs())
+        }
+        owner
+    }
+
     fun onSurfaceCreated(
+        owner: SurfaceOwner<Surface>,
         value: Surface,
         width: Int,
         height: Int,
         newZOrderMode: String,
         newFirstSurfaceTestDrawSucceeded: Boolean,
-    ) {
-        synchronized(lock) {
-            surfaceCreatedCount += 1
-            surfaceWidth = width
-            surfaceHeight = height
+    ): SurfaceRegistration<Surface>? = synchronized(lock) {
+        surfaceCreatedCount += 1
+        val previous = surfaces.active
+        val valid = value.isValid
+        val registration = surfaces.created(owner, value, valid, width, height)
+        if (surfaces.active !== previous && registration != null) {
             zOrderMode = newZOrderMode
             firstSurfaceTestDrawSucceeded = newFirstSurfaceTestDrawSucceeded
-            val newSurfaceId = surfaceIdentity(value)
-            Log.i(
-                "PC_TV_MIRROR",
-                "Surface created id=$newSurfaceId valid=${value.isValid} size=${width}x$height zOrderMode=$newZOrderMode debugDraw=$newFirstSurfaceTestDrawSucceeded count=$surfaceCreatedCount",
-            )
-            if (!value.isValid) {
-                lastDecoderError = "Surface created with an invalid Surface."
-                return
-            }
-            if (sameSurfaceLocked(value) && surface?.isValid == true) {
-                Log.i(
-                    "PC_TV_MIRROR",
-                    "Surface created ignored for unchanged id=$newSurfaceId generation=$surfaceGeneration",
-                )
-                return
-            }
-            if (surface?.isValid == true) {
-                Log.w(
-                    "PC_TV_MIRROR",
-                    "Surface created ignored because active surface id=$surfaceId is still valid; new id=$newSurfaceId",
-                )
-                return
-            }
-
-            surface = value
-            surfaceId = newSurfaceId
-            surfaceGeneration += 1
-            tryConfigureCodecLocked("surfaceCreated generation=$surfaceGeneration")
         }
+        if (!valid && registration != null) {
+            handoffFailure = "Invalid replacement Surface"
+        }
+        Log.i(
+            "PC_TV_MIRROR",
+            "Surface created id=${registration?.generation ?: -1} valid=$valid size=${width}x$height owner=${owner.viewId} active=${surfaces.active?.generation}",
+        )
+        onSurfaceTargetChangedLocked(previous, "surfaceCreated")
+        registration
     }
 
-    fun onSurfaceChanged(value: Surface, width: Int, height: Int) {
+    fun onSurfaceChanged(registration: SurfaceRegistration<Surface>?, width: Int, height: Int) {
         synchronized(lock) {
             surfaceChangedCount += 1
-            surfaceWidth = width
-            surfaceHeight = height
-            val changedSurfaceId = surfaceIdentity(value)
-            Log.i(
-                "PC_TV_MIRROR",
-                "Surface changed id=$changedSurfaceId valid=${value.isValid} size=${width}x$height count=$surfaceChangedCount",
-            )
-            if (sameSurfaceLocked(value) && value.isValid) {
-                Log.i(
-                    "PC_TV_MIRROR",
-                    "Surface changed ignored for unchanged id=$changedSurfaceId generation=$surfaceGeneration",
-                )
-                return
-            }
-            Log.w(
-                "PC_TV_MIRROR",
-                "Surface changed ignored because surfaces are only registered from surfaceCreated; active=$surfaceId changed=$changedSurfaceId valid=${value.isValid}",
-            )
+            val previous = surfaces.active
+            surfaces.changed(registration, registration?.surface?.isValid == true, width, height)
+            onSurfaceTargetChangedLocked(previous, "surfaceChanged")
         }
     }
 
-    fun onSurfaceDestroyed(value: Surface) {
+    fun onSurfaceDestroyed(registration: SurfaceRegistration<Surface>?) {
         synchronized(lock) {
             surfaceDestroyedCount += 1
-            val destroyedSurfaceId = surfaceIdentity(value)
-            Log.i(
-                "PC_TV_MIRROR",
-                "Surface destroyed id=$destroyedSurfaceId valid=${value.isValid} count=$surfaceDestroyedCount",
-            )
-            if (sameSurfaceLocked(value) || surfaceId == destroyedSurfaceId || surface?.isValid != true) {
-                releaseCodecLocked("surfaceDestroyed id=$destroyedSurfaceId generation=$surfaceGeneration")
-                surface = null
-                surfaceId = null
-                surfaceWidth = 0
-                surfaceHeight = 0
-                needsKeyFrame = true
-                return
-            }
-            Log.w(
-                "PC_TV_MIRROR",
-                "Surface destroyed ignored for non-active id=$destroyedSurfaceId active=$surfaceId",
-            )
+            val previous = surfaces.active
+            surfaces.destroyed(registration)
+            onSurfaceTargetChangedLocked(previous, "surfaceDestroyed")
         }
     }
 
-    fun configure(value: H264StreamConfig) {
+    fun onSurfaceOwnerDisposed(owner: SurfaceOwner<Surface>) {
         synchronized(lock) {
+            val previous = surfaces.active
+            surfaces.dispose(owner)
+            onSurfaceTargetChangedLocked(previous, "surfaceOwnerDisposed")
+        }
+    }
+
+    private fun beginSurfaceHandoffLocked(nowUs: Long) {
+        if (surfaces.session != null && config != null &&
+            (handoff == null || handoff?.replacementUs != null)
+        ) {
+            handoff = SurfaceHandoffTiming(nowUs)
+            handoffFailure = null
+        }
+    }
+
+    private fun onSurfaceTargetChangedLocked(previous: SurfaceRegistration<Surface>?, reason: String) {
+        val active = surfaces.active
+        if (active === previous) return
+        val nowUs = elapsedRealtimeUs()
+        if (previous != null) beginSurfaceHandoffLocked(nowUs)
+        // Finish using the old target before a framework destruction callback returns.
+        releaseCodecLocked(reason)
+        needsKeyFrame = true
+        surfaces.clearConfigurationFailure()
+        configurePending = active != null && config != null && surfaces.session != null
+        if (active != null) {
+            handoff?.let {
+                it.replaced(elapsedRealtimeUs())
+                handoffCount++
+            }
+        }
+        Log.i(
+            "PC_TV_MIRROR",
+            "Surface target reason=$reason previous=${previous?.generation} owner=${active?.owner?.viewId} generation=${active?.generation}",
+        )
+        lock.notifyAll()
+    }
+
+    fun configure(session: Long, value: H264StreamConfig) {
+        synchronized(lock) {
+            if (surfaces.session != session) return
             val newFingerprint = H264ConfigFingerprint.from(value)
             surfaceRequestedRateFps = value.fps.toDouble()
             val previousFingerprint = configFingerprint
@@ -2695,6 +2763,7 @@ private class StageOneVideoDecoder(
             }
 
             if (changed) {
+                surfaces.clearConfigurationFailure()
                 if (codec != null && configuredFingerprint != newFingerprint) {
                     releaseCodecLocked("config fingerprint changed")
                 }
@@ -2705,6 +2774,7 @@ private class StageOneVideoDecoder(
     }
 
     fun queueAccessUnit(
+        session: Long,
         payload: ByteArray,
         ptsUs: Long,
         sequenceNumber: Long,
@@ -2712,6 +2782,7 @@ private class StageOneVideoDecoder(
         arrivalUs: Long,
     ): Boolean {
         return synchronized(lock) {
+            if (surfaces.session != session) return@synchronized false
             if (pacingTrace.enabled) {
                 val lockAcquiredUs = elapsedRealtimeUs()
                 pacingTrace.record("decodeQueueLock", lockAcquiredUs, value = lockAcquiredUs - arrivalUs)
@@ -2731,10 +2802,12 @@ private class StageOneVideoDecoder(
             }
 
             if (codec == null) {
-                droppedFrames += 1
-                pacingTrace.record("receiverDrop", arrivalUs, ptsUs)
-                lastDecoderError = "MediaCodec is not configured for access units yet."
-                return@synchronized false
+                if (keyFrame) tryConfigureCodecLocked("keyframe recovery")
+                if (codec == null) {
+                    droppedFrames += 1
+                    pacingTrace.record("receiverDrop", arrivalUs, ptsUs)
+                    return@synchronized false
+                }
             }
 
             dropStaleQueuedAccessUnitsLocked(arrivalUs)
@@ -2811,13 +2884,26 @@ private class StageOneVideoDecoder(
         }
     }
 
-    fun releaseCodec() {
+    fun startSession(): Long = synchronized(lock) {
+        releaseCodecLocked("new receiver session")
+        resetDiagnostics()
+        surfaces.startSession()
+    }
+
+    fun isSessionActive(session: Long): Boolean = synchronized(lock) { surfaces.session == session }
+
+    fun releaseCodec(expectedSession: Long? = null) {
         synchronized(lock) {
-            accessUnitQueue.clear()
-            receiverQueueDepth = 0
-            lock.notifyAll()
+            if (!surfaces.stopSession(expectedSession)) return
             releaseCodecLocked("receiver stop/end-of-stream")
+            configurePending = false
+            surfaces.clearConfigurationFailure()
+            config = null
+            configFingerprint = null
+            handoff = null
+            handoffFailure = null
             needsKeyFrame = true
+            lock.notifyAll()
         }
     }
 
@@ -2827,6 +2913,7 @@ private class StageOneVideoDecoder(
                 if (!decoderWorkerRunning) {
                     return
                 }
+                if (configurePending) tryConfigureCodecLocked("Surface replacement")
                 pumpDecoderLocked()
             }
             if (madeProgress) {
@@ -2838,10 +2925,12 @@ private class StageOneVideoDecoder(
                     return
                 }
                 try {
-                    if (accessUnitQueue.isEmpty() && (codec == null || paused)) {
-                        lock.wait()
-                    } else {
-                        lock.wait(DECODER_IDLE_WAIT_MS)
+                    if (!configurePending) {
+                        if (accessUnitQueue.isEmpty() && (codec == null || paused)) {
+                            lock.wait()
+                        } else {
+                            lock.wait(DECODER_IDLE_WAIT_MS)
+                        }
                     }
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
@@ -2955,6 +3044,7 @@ private class StageOneVideoDecoder(
                 budget.recordInputQueued()
                 inputsQueued += 1
                 if (unit.keyFrame) {
+                    handoff?.keyframe(decoderInputUs)
                     needsKeyFrame = false
                     rendererMode = "immediate"
                 }
@@ -3008,41 +3098,32 @@ private class StageOneVideoDecoder(
     }
 
     private fun tryConfigureCodecLocked(reason: String) {
-        val activeSurface = surface
-        val activeConfig = config
-        val activeFingerprint = configFingerprint
-        val activeSurfaceId = surfaceId
-        if (activeSurface == null) {
-            return
-        }
+        configurePending = false
+        val target = surfaces.target() ?: return
+        val activeSurface = surfaces.active?.surface ?: return
+        val activeConfig = config ?: return
+        val activeFingerprint = configFingerprint ?: return
         if (!activeSurface.isValid) {
             lastDecoderError = "Surface is not valid for MediaCodec configuration."
-            return
-        }
-        if (activeConfig == null || activeFingerprint == null) {
+            if (handoff != null) handoffFailure = lastDecoderError
             return
         }
         if (codec != null) {
-            if (codecSurfaceId == activeSurfaceId && configuredFingerprint == activeFingerprint) {
+            if (surfaces.codecBinding?.target == target && configuredFingerprint == activeFingerprint) {
                 return
             }
             releaseCodecLocked("codec target changed before configure")
         }
-        if (codecCreateCount > 0 && configuredFingerprint == activeFingerprint && codecSurfaceId == activeSurfaceId) {
-            Log.i(
-                "PC_TV_MIRROR",
-                "MediaCodec recreate skipped for unchanged surface/config fingerprint=$activeFingerprint",
-            )
-            return
-        }
 
+        val configureStartedUs = elapsedRealtimeUs()
+        if (!surfaces.canConfigure(target, configureStartedUs)) return
         var newCodec: MediaCodec? = null
         try {
             newCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             codecCreateCount += 1
             Log.i(
                 "PC_TV_MIRROR",
-                "MediaCodec created reason=$reason count=$codecCreateCount surfaceId=$activeSurfaceId fingerprint=$activeFingerprint",
+                "MediaCodec created reason=$reason count=$codecCreateCount surfaceId=${target.surfaceGeneration} fingerprint=$activeFingerprint",
             )
             val format = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_AVC,
@@ -3057,15 +3138,17 @@ private class StageOneVideoDecoder(
             applyVideoFrameRateHintLocked(activeSurface, activeConfig)
             newCodec.configure(format, activeSurface, null, 0)
             newCodec.start()
-            registerCodecRenderListenerLocked(newCodec)
+            val binding = checkNotNull(surfaces.codecConfigured(target))
+            handoff?.takeIf { it.replacementUs != null && it.outputAtUs == null }
+                ?.configured(configureStartedUs, elapsedRealtimeUs())
             codec = newCodec
+            lastDecoderError = null
+            registerCodecRenderListenerLocked(newCodec, binding)
             newCodec = null
             configuredFingerprint = activeFingerprint
-            codecSurfaceId = activeSurfaceId
             configuredWidth = activeConfig.width
             configuredHeight = activeConfig.height
             needsKeyFrame = true
-            lastDecoderError = null
             Log.i(
                 "PC_TV_MIRROR",
                 "MediaCodec configured width=${activeConfig.width} height=${activeConfig.height} fps=${activeConfig.fps} SPS=${activeConfig.sps.size} PPS=${activeConfig.pps.size}",
@@ -3077,6 +3160,10 @@ private class StageOneVideoDecoder(
             recordDecoderErrorLocked(error.message ?: "MediaCodec configure/start failed.")
             needsKeyFrame = true
         } finally {
+            if (codec == null) {
+                surfaces.codecConfigurationFailed(target, elapsedRealtimeUs())
+                if (handoff != null) handoffFailure = lastDecoderError
+            }
             releaseCodecQuietly(newCodec, "failed configure cleanup")
         }
     }
@@ -3152,6 +3239,17 @@ private class StageOneVideoDecoder(
                     if (render) {
                         val released = releaseOutputBufferImmediatelyLocked(activeCodec, outputIndex)
                         if (released) {
+                            if (!outputReleasedForCurrentCodec) {
+                                outputReleasedForCurrentCodec = true
+                                val recovery = handoff
+                                if (recovery != null && recovery.output(elapsedRealtimeUs())) {
+                                    recoveredHandoffs++
+                                    Log.i(
+                                        "PC_TV_MIRROR",
+                                        "Surface handoff recovered generation=${surfaces.active?.generation} ${recovery.diagnostics()}",
+                                    )
+                                }
+                            }
                             recordDecoderOutputLocked(bufferInfo.presentationTimeUs)
                             releasedToSurfaceFrames += 1
                             if (!firstOutputBufferReleaseLogged) {
@@ -3333,10 +3431,12 @@ private class StageOneVideoDecoder(
         receiverQueueDepth = 0
         firstPacingPtsUs = null
         firstLocalRenderTimeNs = null
-        val activeCodec = codec ?: return
+        outputReleasedForCurrentCodec = false
+        lastCodecRenderNs = null
+        surfaces.retireCodec()
+        val activeCodec = codec
         codec = null
         configuredFingerprint = null
-        codecSurfaceId = null
         releaseCodecQuietly(activeCodec, reason)
     }
 
@@ -3355,10 +3455,6 @@ private class StageOneVideoDecoder(
         }
         error.message?.let { parts.add(it) }
         return parts.joinToString(" ")
-    }
-
-    private fun sameSurfaceLocked(value: Surface): Boolean {
-        return surface === value && surfaceId == surfaceIdentity(value)
     }
 
     private fun releaseCodecQuietly(value: MediaCodec?, reason: String) {
@@ -3386,16 +3482,19 @@ private class MirrorSurfaceViewFactory(
 ) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
     override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
         val options = MirrorSurfaceOptions.fromArgs(args)
+        val owner = receiverServer.openSurfaceOwner(viewId)
         return when (options.backend) {
             VideoSurfaceBackend.SURFACE_VIEW -> MirrorSurfacePlatformView(
                 context,
                 receiverServer,
                 options,
+                owner,
             )
             VideoSurfaceBackend.TEXTURE_VIEW -> MirrorTexturePlatformView(
                 context,
                 receiverServer,
                 options,
+                owner,
             )
         }
     }
@@ -3405,12 +3504,14 @@ private class MirrorSurfacePlatformView(
     context: Context,
     private val receiverServer: StageOneReceiverServer,
     private val options: MirrorSurfaceOptions,
+    private val owner: SurfaceOwner<Surface>,
 ) : PlatformView {
+    private var registration: SurfaceRegistration<Surface>? = null
     private val rootView = FitCenterVideoFrameLayout(
         context,
         options.scaleMode,
     ) { metrics ->
-        receiverServer.onVideoLayout(metrics)
+        receiverServer.onVideoLayout(owner, metrics)
     }.apply {
         layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3422,21 +3523,23 @@ private class MirrorSurfacePlatformView(
 
     private val callback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
+            if (owner.disposed) return
             val frame = holder.surfaceFrame
-            val testDrawSucceeded = if (options.debugSurfaceColor) {
+            val testDrawSucceeded = if (options.debugSurfaceColor && registration == null) {
                 drawDebugSurfaceColor(holder.surface)
             } else {
                 false
             }
-            receiverServer.onDisplayMetrics(DisplayMetricsSnapshot.from(rootView.display))
-            receiverServer.onDisplayMetrics(DisplayMetricsSnapshot.from(rootView.display))
-        receiverServer.onSurfaceCreated(
+            receiverServer.onDisplayMetrics(owner, DisplayMetricsSnapshot.from(rootView.display))
+            val created = receiverServer.onSurfaceCreated(
+                owner,
                 holder.surface,
                 frame.width(),
                 frame.height(),
                 options.zOrderMode.wireName,
                 testDrawSucceeded,
             )
+            if (created != null) registration = created
         }
 
         override fun surfaceChanged(
@@ -3445,12 +3548,14 @@ private class MirrorSurfacePlatformView(
             width: Int,
             height: Int,
         ) {
-            receiverServer.onDisplayMetrics(DisplayMetricsSnapshot.from(rootView.display))
-            receiverServer.onSurfaceChanged(holder.surface, width, height)
+            receiverServer.onDisplayMetrics(owner, DisplayMetricsSnapshot.from(rootView.display))
+            receiverServer.onSurfaceChanged(registration?.takeIf { it.surface === holder.surface }, width, height)
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
-            receiverServer.onSurfaceDestroyed(holder.surface)
+            val destroyed = registration?.takeIf { it.surface === holder.surface }
+            if (destroyed != null) registration = null
+            receiverServer.onSurfaceDestroyed(destroyed)
         }
     }
 
@@ -3482,6 +3587,8 @@ private class MirrorSurfacePlatformView(
     override fun getView(): View = rootView
 
     override fun dispose() {
+        receiverServer.onSurfaceOwnerDisposed(owner)
+        registration = null
         rootView.keepScreenOn = false
         surfaceView.keepScreenOn = false
         surfaceView.holder.removeCallback(callback)
@@ -3499,13 +3606,15 @@ private class MirrorTexturePlatformView(
     context: Context,
     private val receiverServer: StageOneReceiverServer,
     private val options: MirrorSurfaceOptions,
+    private val owner: SurfaceOwner<Surface>,
 ) : PlatformView, TextureView.SurfaceTextureListener {
-    private var outputSurface: Surface? = null
+    private val outputSurface = TextureSurfaceSlot<SurfaceTexture, Surface> { it.release() }
+    private var registration: SurfaceRegistration<Surface>? = null
     private val rootView = FitCenterVideoFrameLayout(
         context,
         options.scaleMode,
     ) { metrics ->
-        receiverServer.onVideoLayout(metrics)
+        receiverServer.onVideoLayout(owner, metrics)
         applyTextureFitMatrix(metrics)
     }.apply {
         layoutParams = ViewGroup.LayoutParams(
@@ -3541,14 +3650,11 @@ private class MirrorTexturePlatformView(
     override fun getView(): View = rootView
 
     override fun dispose() {
+        receiverServer.onSurfaceOwnerDisposed(owner)
         rootView.keepScreenOn = false
         textureView.keepScreenOn = false
         textureView.surfaceTextureListener = null
-        outputSurface?.let { surface ->
-            receiverServer.onSurfaceDestroyed(surface)
-            surface.release()
-        }
-        outputSurface = null
+        outputSurface.clear { registration = null }
     }
 
     override fun onSurfaceTextureAvailable(
@@ -3556,21 +3662,27 @@ private class MirrorTexturePlatformView(
         width: Int,
         height: Int,
     ) {
-        val surface = Surface(surfaceTexture)
-        outputSurface = surface
-        val testDrawSucceeded = if (options.debugSurfaceColor) {
+        if (owner.disposed || textureView.surfaceTexture !== surfaceTexture) return
+        val existing = outputSurface.current(surfaceTexture)
+        val surface = existing ?: Surface(surfaceTexture).also {
+            outputSurface.clear { destroyRegistration() }
+            outputSurface.replace(surfaceTexture, it)
+        }
+        val testDrawSucceeded = if (options.debugSurfaceColor && existing == null) {
             drawDebugSurfaceColor(surface)
         } else {
             false
         }
-        receiverServer.onDisplayMetrics(DisplayMetricsSnapshot.from(rootView.display))
-        receiverServer.onSurfaceCreated(
+        receiverServer.onDisplayMetrics(owner, DisplayMetricsSnapshot.from(rootView.display))
+        val created = receiverServer.onSurfaceCreated(
+            owner,
             surface,
             width,
             height,
             options.zOrderMode.wireName,
             testDrawSucceeded,
         )
+        if (created != null) registration = created
     }
 
     override fun onSurfaceTextureSizeChanged(
@@ -3578,19 +3690,20 @@ private class MirrorTexturePlatformView(
         width: Int,
         height: Int,
     ) {
-        outputSurface?.let { surface ->
-            receiverServer.onDisplayMetrics(DisplayMetricsSnapshot.from(rootView.display))
-            receiverServer.onSurfaceChanged(surface, width, height)
-        }
+        val surface = outputSurface.current(surfaceTexture)
+        receiverServer.onDisplayMetrics(owner, DisplayMetricsSnapshot.from(rootView.display))
+        receiverServer.onSurfaceChanged(registration?.takeIf { it.surface === surface }, width, height)
     }
 
     override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
-        outputSurface?.let { surface ->
-            receiverServer.onSurfaceDestroyed(surface)
-            surface.release()
-        }
-        outputSurface = null
+        outputSurface.clear(surfaceTexture) { destroyRegistration() }
         return true
+    }
+
+    private fun destroyRegistration() {
+        val destroyed = registration
+        registration = null
+        receiverServer.onSurfaceDestroyed(destroyed)
     }
 
     override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
@@ -4188,10 +4301,6 @@ private fun calculateVideoLayoutMetrics(
         scaleMode = normalizedScaleMode,
         aspectRatioError = kotlin.math.abs(renderedAspect - sourceAspect),
     )
-}
-
-private fun surfaceIdentity(surface: Surface): Int {
-    return System.identityHashCode(surface)
 }
 
 private fun elapsedRealtimeUs(): Long {

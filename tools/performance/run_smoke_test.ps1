@@ -7,6 +7,7 @@ param(
     [string]$SdkRoot,
     [string]$Profile = 'Cinema1080p24',
     [ValidateRange(15,900)][int]$BootTimeoutSeconds = 180,
+    [ValidateRange(4096,1073741824)][long]$EmulatorLogBudgetBytes = 100000000,
     [ValidateRange(10,600)][int]$StreamTimeoutSeconds = 90,
     [ValidateRange(5,600)][int]$DurationSeconds = 30,
     [ValidateRange(0,300)][int]$WarmupSeconds = 0,
@@ -33,6 +34,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/local_test.ps1"
+. "$PSScriptRoot/emulator_test_process.ps1"
 . "$PSScriptRoot/pacing_trace.ps1"
 if (!$ProjectRoot) { $ProjectRoot = $LocalProjectRoot }
 $directory = New-TestArtifactDirectory
@@ -74,10 +76,11 @@ try {
     $sdk = Get-AndroidSdk $project.Root $SdkRoot
     Assert-InteractiveDesktop
     $emulatorOptions = @{ AvdName = $AvdName; BootTimeoutSeconds = $BootTimeoutSeconds
-        SdkRoot = $sdk.Root; ProjectRoot = $project.Root }
+        SdkRoot = $sdk.Root; ProjectRoot = $project.Root; LogDirectory = $directory
+        EmulatorLogBudgetBytes = $EmulatorLogBudgetBytes }
     if ($Serial) { $emulatorOptions.Serial = $Serial }
     $device = & "$PSScriptRoot/start_emulator.ps1" @emulatorOptions
-    $result.device = $device
+    $result.device = $device | Select-Object -Property * -ExcludeProperty EmulatorProcess
     $build = @{ SenderExe = $SenderExecutablePath; ReceiverApk = $ReceiverApkPath }
     if (!$SkipBuild) {
         $buildOptions = @{ ProjectRoot = $project.Root; AndroidTarget = $device.BuildTarget
@@ -102,6 +105,17 @@ try {
     $result.sender = [ordered]@{ pid = $sender.ProcessId; executable = $sender.Executable; reused = $sender.Reused }
     if ($Mode -eq 'Launch') {
         $result.status = 'apps_launched'
+        if ($device.EmulatorProcess) {
+            Write-Host 'Close the test emulator or press Ctrl+C here to end this launch session.'
+            while (!$device.EmulatorProcess.HasExited) {
+                $device.EmulatorProcess.CheckWriters()
+                Start-Sleep -Milliseconds 500
+            }
+            $device.EmulatorProcess.CheckWriters()
+            if ($device.EmulatorProcess.ExitCode -ne 0) {
+                throw "Emulator launcher exited with code $($device.EmulatorProcess.ExitCode)."
+            }
+        }
     } else {
         $deadline = [DateTime]::UtcNow.AddSeconds(15)
         do {
@@ -182,60 +196,70 @@ try {
     $result.status = 'failed'
     $result.issues += $_.Exception.Message
 } finally {
-    if ($device) {
-        try {
-            $logOptions = @{ Serial = $device.Serial; ProjectRoot = $ProjectRoot; SdkRoot = $sdk.Root
-                OutputDirectory = $directory }
-            if ($logStart) { $logOptions.Since = $logStart }
-            if ($receiverPid) { $logOptions.ReceiverPid = $receiverPid }
-            $collected = & "$PSScriptRoot/collect_logs.ps1" @logOptions
-            $result.issues += $collected.Issues
-        } catch { $result.issues += $_.Exception.Message }
-    }
-    if ($pattern -and !$pattern.HasExited) {
-        try { $pattern.Kill() } catch { $result.issues += $_.Exception.Message }
-    }
-    if ($sender -and !$sender.Reused -and ($Mode -ne 'Launch' -or $failure) -and !$sender.Process.HasExited) {
-        try {
-            if (!$sender.Process.CloseMainWindow() -or !$sender.Process.WaitForExit(5000)) {
-                $result.issues += "Close the Sender window manually (PID $($sender.ProcessId))."
-            }
-        } catch { $result.issues += $_.Exception.Message }
-    }
-    if ($forwardPort) {
-        try { $null = Invoke-TestAdb $sdk.Adb $device.Serial @('forward','--remove',"tcp:$forwardPort") }
-        catch { $result.issues += $_.Exception.Message }
-    }
-    if ($FramePacingTrace -and $result.performance) {
-        try {
-            $boundaries = $result.performance.pacingBoundaries
-            $target = $result.performance.videoMetrics.targetFrameIntervalMs
-            $targetMs = if ($target -is [double] -and $target -gt 0) {
-                1000 / [math]::Round(1000 / $target)
-            } else { 0 }
-            $guestPath = "/sdcard/Android/data/$($project.ApplicationId)/cache/pacing-$pacingTraceId.csv"
-            $traceDeadline = [DateTime]::UtcNow.AddSeconds(20)
-            do {
-                $tail = Invoke-TestAdb $sdk.Adb $device.Serial @('shell','tail','-n','1',$guestPath) -AllowFailure -TimeoutSeconds 5
-                if ($tail.ExitCode -eq 0 -and $tail.StdOut -match '^traceEnd,') {
-                    $null = Invoke-TestAdb $sdk.Adb $device.Serial @('pull',$guestPath,$receiverTrace)
-                    break
+    try {
+        if ($device -and ($Mode -ne 'Launch' -or !$device.EmulatorProcess -or !$device.EmulatorProcess.HasExited)) {
+            try {
+                $logOptions = @{ Serial = $device.Serial; ProjectRoot = $ProjectRoot; SdkRoot = $sdk.Root
+                    OutputDirectory = $directory }
+                if ($logStart) { $logOptions.Since = $logStart }
+                if ($receiverPid) { $logOptions.ReceiverPid = $receiverPid }
+                $collected = & "$PSScriptRoot/collect_logs.ps1" @logOptions
+                $result.issues += $collected.Issues
+            } catch { $result.issues += $_.Exception.Message }
+        }
+        if ($pattern -and !$pattern.HasExited) {
+            try { $pattern.Kill() } catch { $result.issues += $_.Exception.Message }
+        }
+        if ($sender -and !$sender.Reused -and ($Mode -ne 'Launch' -or $failure) -and !$sender.Process.HasExited) {
+            try {
+                if (!$sender.Process.CloseMainWindow() -or !$sender.Process.WaitForExit(5000)) {
+                    $result.issues += "Close the Sender window manually (PID $($sender.ProcessId))."
                 }
-                Start-Sleep -Milliseconds 500
-            } while ([DateTime]::UtcNow -lt $traceDeadline)
-            $pacing = [ordered]@{
-                targetIntervalMs = if ($targetMs -gt 0) { $targetMs } else { 'unavailable' }
-                sender = Measure-PacingTrace $senderTrace $boundaries.start.senderUs $boundaries.end.senderUs $targetMs Sender
-                receiver = Measure-PacingTrace $receiverTrace $boundaries.start.receiverUs $boundaries.end.receiverUs $targetMs Receiver
-            }
-            Write-TestJson $pacing (Join-Path $directory 'frame-pacing.json')
-            $result.framePacing = $pacing
-            foreach ($side in 'sender','receiver') {
-                if ($pacing[$side].status -ne 'available') {
-                    $result.issues += "Frame pacing trace (${side}): $($pacing[$side].reason)"
+            } catch { $result.issues += $_.Exception.Message }
+        }
+        if ($forwardPort) {
+            try { $null = Invoke-TestAdb $sdk.Adb $device.Serial @('forward','--remove',"tcp:$forwardPort") }
+            catch { $result.issues += $_.Exception.Message }
+        }
+        if ($FramePacingTrace -and $result.performance) {
+            try {
+                $boundaries = $result.performance.pacingBoundaries
+                $target = $result.performance.videoMetrics.targetFrameIntervalMs
+                $targetMs = if ($target -is [double] -and $target -gt 0) {
+                    1000 / [math]::Round(1000 / $target)
+                } else { 0 }
+                $guestPath = "/sdcard/Android/data/$($project.ApplicationId)/cache/pacing-$pacingTraceId.csv"
+                $traceDeadline = [DateTime]::UtcNow.AddSeconds(20)
+                do {
+                    $tail = Invoke-TestAdb $sdk.Adb $device.Serial @('shell','tail','-n','1',$guestPath) -AllowFailure -TimeoutSeconds 5
+                    if ($tail.ExitCode -eq 0 -and $tail.StdOut -match '^traceEnd,') {
+                        $null = Invoke-TestAdb $sdk.Adb $device.Serial @('pull',$guestPath,$receiverTrace)
+                        break
+                    }
+                    Start-Sleep -Milliseconds 500
+                } while ([DateTime]::UtcNow -lt $traceDeadline)
+                $pacing = [ordered]@{
+                    targetIntervalMs = if ($targetMs -gt 0) { $targetMs } else { 'unavailable' }
+                    sender = Measure-PacingTrace $senderTrace $boundaries.start.senderUs $boundaries.end.senderUs $targetMs Sender
+                    receiver = Measure-PacingTrace $receiverTrace $boundaries.start.receiverUs $boundaries.end.receiverUs $targetMs Receiver
                 }
+                Write-TestJson $pacing (Join-Path $directory 'frame-pacing.json')
+                $result.framePacing = $pacing
+                foreach ($side in 'sender','receiver') {
+                    if ($pacing[$side].status -ne 'available') {
+                        $result.issues += "Frame pacing trace (${side}): $($pacing[$side].reason)"
+                    }
+                }
+            } catch { $result.issues += "Frame pacing diagnostics: $($_.Exception.Message)" }
+        }
+    } finally {
+        if ($device -and $device.EmulatorProcess) {
+            try { Stop-OwnedEmulatorProcess $device.EmulatorProcess $device.EmulatorLogDirectory }
+            catch {
+                $result.issues += $_.Exception.Message
+                if (!$failure) { $failure = $_; $result.status = 'failed' }
             }
-        } catch { $result.issues += "Frame pacing diagnostics: $($_.Exception.Message)" }
+        }
     }
     $result.endedUtc = [DateTime]::UtcNow.ToString('o')
     Write-TestJson $result (Join-Path $directory 'result.json')
