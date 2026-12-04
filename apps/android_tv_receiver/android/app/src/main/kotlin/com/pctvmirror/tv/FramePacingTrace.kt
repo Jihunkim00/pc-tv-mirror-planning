@@ -41,6 +41,8 @@ internal class FramePacingTrace {
         ptsUs: Long = -1,
         queueDepth: Int = -1,
         value: Long = -1,
+        sequenceNumber: Long = -1,
+        dropReason: DecoderDropReason? = null,
     ) {
         if (samples == null) return
         synchronized(lock) {
@@ -55,6 +57,8 @@ internal class FramePacingTrace {
             data.ptsUs[index] = ptsUs
             data.queueDepths[index] = queueDepth
             data.values[index] = value
+            data.sequenceNumbers[index] = sequenceNumber
+            data.dropReasons[index] = dropReason
         }
     }
 
@@ -66,15 +70,16 @@ internal class FramePacingTrace {
         }
         try {
             data.file.bufferedWriter().use { writer ->
-                writer.appendLine("stage,atUs,ptsUs,queueDepth,value")
-                writer.appendLine("traceStart,${data.startedUs},-1,-1,-1")
+                writer.appendLine("stage,atUs,ptsUs,queueDepth,value,sequenceNumber,dropReason")
+                writer.appendLine("traceStart,${data.startedUs},-1,-1,-1,-1,")
                 repeat(data.size) { index ->
                     writer.appendLine(
                         "${data.stages[index]},${data.timesUs[index]},${data.ptsUs[index]}," +
-                            "${data.queueDepths[index]},${data.values[index]}",
+                            "${data.queueDepths[index]},${data.values[index]}," +
+                            "${data.sequenceNumbers[index]},${data.dropReasons[index]?.name.orEmpty()}",
                     )
                 }
-                writer.appendLine("traceEnd,$atUs,-1,-1,${data.overflow}")
+                writer.appendLine("traceEnd,$atUs,-1,-1,${data.overflow},-1,")
             }
         } catch (_: IOException) {
             // The harness treats missing or incomplete output as unavailable.
@@ -91,6 +96,8 @@ internal class FramePacingTrace {
         val ptsUs = LongArray(CAPACITY)
         val queueDepths = IntArray(CAPACITY)
         val values = LongArray(CAPACITY)
+        val sequenceNumbers = LongArray(CAPACITY)
+        val dropReasons = arrayOfNulls<DecoderDropReason>(CAPACITY)
         var size = 0
         var overflow = 0L
     }

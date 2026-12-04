@@ -1,11 +1,74 @@
 package com.pctvmirror.tv
 
+import java.nio.ByteBuffer
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 class DecoderPumpPolicyTest {
+    @Test
+    fun validAcquiredBufferIsFilledAndSubmittedOnce() {
+        val payload = byteArrayOf(1, 2)
+        val buffer = ByteBuffer.allocate(2)
+        var submissions = 0
+
+        assertTrue(submitOwnedCodecInput(payload, { buffer }, { submissions++ }) { _, _ ->
+            fail("A valid submission must keep the codec.")
+        })
+
+        assertEquals(1, submissions)
+        assertContentEquals(payload, buffer.array())
+    }
+
+    @Test
+    fun missingAndUndersizedBuffersRetireWithoutSubmitting() {
+        for (buffer in listOf(null, ByteBuffer.allocate(1))) {
+            val failures = mutableListOf<DecoderDropReason>()
+            assertFalse(submitOwnedCodecInput(byteArrayOf(1, 2), { buffer }, {
+                fail("An invalid buffer must never be submitted.")
+            }) { reason, _ -> failures.add(reason) })
+            assertEquals(listOf(DecoderDropReason.INVALID_INPUT), failures)
+        }
+    }
+
+    @Test
+    fun emptyPayloadDoesNotSubmitAnAcquiredIndex() {
+        assertFalse(submitOwnedCodecInput(byteArrayOf(), { ByteBuffer.allocate(2) }, {
+            fail("An empty access unit must never be submitted.")
+        }) { reason, _ -> assertEquals(DecoderDropReason.INVALID_INPUT, reason) })
+    }
+
+    @Test
+    fun bufferLookupAndCopyFailuresRetireTheCodecWithoutSubmitting() {
+        val lookups = listOf<() -> ByteBuffer?>(
+            { throw IllegalStateException("Input buffer unavailable") },
+            { ByteBuffer.allocate(2).asReadOnlyBuffer() },
+        )
+        for (getInput in lookups) {
+            val failures = mutableListOf<DecoderDropReason>()
+            assertFalse(submitOwnedCodecInput(byteArrayOf(1), getInput, {
+                fail("A lookup or copy failure must never submit the index.")
+            }) { reason, _ -> failures.add(reason) })
+            assertEquals(listOf(DecoderDropReason.CODEC_ERROR), failures)
+        }
+    }
+
+    @Test
+    fun submissionFailureRetiresTheCodecInsteadOfRetryingTheIndex() {
+        var attempts = 0
+        val failures = mutableListOf<DecoderDropReason>()
+        assertFalse(submitOwnedCodecInput(byteArrayOf(1), { ByteBuffer.allocate(2) }, {
+            attempts++
+            throw IllegalStateException("queueInputBuffer failed")
+        }) { reason, _ -> failures.add(reason) })
+
+        assertEquals(1, attempts)
+        assertEquals(listOf(DecoderDropReason.CODEC_ERROR), failures)
+    }
+
     private data class TestAccessUnit(
         val name: String,
         val ptsUs: Long,

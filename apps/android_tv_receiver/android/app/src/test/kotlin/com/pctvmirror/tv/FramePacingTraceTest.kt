@@ -38,14 +38,17 @@ class FramePacingTraceTest {
             trace.start(40)
             assertTrue(trace.enabled)
             trace.record("receive", 50, ptsUs = 100)
+            trace.record("receiverDrop", 55, ptsUs = 90, sequenceNumber = 7,
+                dropReason = DecoderDropReason.INVALID_INPUT)
             trace.finish(60)
             assertFalse(trace.enabled)
             assertEquals(
                 listOf(
-                    "stage,atUs,ptsUs,queueDepth,value",
-                    "traceStart,40,-1,-1,-1",
-                    "receive,50,100,-1,-1",
-                    "traceEnd,60,-1,-1,0",
+                    "stage,atUs,ptsUs,queueDepth,value,sequenceNumber,dropReason",
+                    "traceStart,40,-1,-1,-1,-1,",
+                    "receive,50,100,-1,-1,-1,",
+                    "receiverDrop,55,90,-1,-1,7,INVALID_INPUT",
+                    "traceEnd,60,-1,-1,0,-1,",
                 ),
                 file.readLines(),
             )

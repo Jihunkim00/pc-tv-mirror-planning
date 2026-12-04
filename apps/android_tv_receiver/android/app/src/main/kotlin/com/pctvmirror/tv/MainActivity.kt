@@ -3004,68 +3004,75 @@ private class StageOneVideoDecoder(
             decoderInputDequeueAttempts += 1
             val dequeueUs = elapsedRealtimeUs()
             decoderInputDequeueAttemptCounter.record(dequeueUs)
-            try {
-                val inputIndex = activeCodec.dequeueInputBuffer(0)
-                if (inputIndex < 0) {
-                    decoderInputUnavailableCount += 1
-                    decoderInputUnavailableCounter.record(dequeueUs)
-                    break
-                }
-                decoderInputDequeueSuccesses += 1
-                decoderInputDequeueSuccessCounter.record(dequeueUs)
-
-                val inputBuffer = activeCodec.getInputBuffer(inputIndex)
-                if (inputBuffer == null || unit.payload.size > inputBuffer.capacity()) {
-                    lastDecoderError = "Access unit did not fit in a MediaCodec input buffer."
-                    break
-                }
-
-                inputBuffer.clear()
-                inputBuffer.put(unit.payload)
-                val decoderInputUs = elapsedRealtimeUs()
-                activeCodec.queueInputBuffer(
-                    inputIndex,
-                    0,
-                    unit.payload.size,
-                    unit.ptsUs,
-                    0,
-                )
-                check(accessUnitQueue.removeHeadIf(unit)) {
-                    "Decoder input queue head changed before queueInputBuffer commit."
-                }
-                receiverQueueDepth = accessUnitQueue.size
-                decoderInputFrames += 1
-                decoderInputCounter.record(decoderInputUs)
-                pacingTrace.record(
-                    "decodeInput", decoderInputUs, unit.ptsUs,
-                    value = decoderInputUs - unit.arrivalUs,
-                )
-                recordDecoderInputLocked(unit.ptsUs, unit.arrivalUs, decoderInputUs)
-                budget.recordInputQueued()
-                inputsQueued += 1
-                if (unit.keyFrame) {
-                    handoff?.keyframe(decoderInputUs)
-                    needsKeyFrame = false
-                    rendererMode = "immediate"
-                }
-                lastDecoderError = null
-            } catch (error: MediaCodec.CodecException) {
-                droppedFrames += 1
-                pacingTrace.record("receiverDrop", elapsedRealtimeUs(), unit.ptsUs)
-                recordDecoderErrorLocked(describeCodecException(error))
-                releaseCodecLocked("MediaCodec CodecException while queueing input")
-                needsKeyFrame = true
-                break
+            val inputIndex = try {
+                activeCodec.dequeueInputBuffer(0)
             } catch (error: Exception) {
-                droppedFrames += 1
-                pacingTrace.record("receiverDrop", elapsedRealtimeUs(), unit.ptsUs)
-                recordDecoderErrorLocked(error.message ?: "MediaCodec input failed.")
-                releaseCodecLocked("MediaCodec exception while queueing input")
-                needsKeyFrame = true
+                recoverFailedInputLocked(DecoderDropReason.CODEC_ERROR, error)
                 break
             }
+            if (inputIndex < 0) {
+                decoderInputUnavailableCount += 1
+                decoderInputUnavailableCounter.record(dequeueUs)
+                break
+            }
+            decoderInputDequeueSuccesses += 1
+            decoderInputDequeueSuccessCounter.record(dequeueUs)
+
+            var decoderInputUs = 0L
+            val submitted = submitOwnedCodecInput(
+                payload = unit.payload,
+                getInput = { activeCodec.getInputBuffer(inputIndex) },
+                submit = {
+                    decoderInputUs = elapsedRealtimeUs()
+                    activeCodec.queueInputBuffer(inputIndex, 0, unit.payload.size, unit.ptsUs, 0)
+                },
+                retire = { reason, error -> recoverFailedInputLocked(reason, error) },
+            )
+            if (!submitted) break
+
+            check(accessUnitQueue.removeHeadIf(unit)) {
+                "Decoder input queue head changed before queueInputBuffer commit."
+            }
+            receiverQueueDepth = accessUnitQueue.size
+            decoderInputFrames += 1
+            decoderInputCounter.record(decoderInputUs)
+            pacingTrace.record(
+                "decodeInput", decoderInputUs, unit.ptsUs,
+                value = decoderInputUs - unit.arrivalUs,
+            )
+            recordDecoderInputLocked(unit.ptsUs, unit.arrivalUs, decoderInputUs)
+            budget.recordInputQueued()
+            inputsQueued += 1
+            if (unit.keyFrame) {
+                handoff?.keyframe(decoderInputUs)
+                needsKeyFrame = false
+                rendererMode = "immediate"
+            }
+            lastDecoderError = null
         }
         return inputsQueued
+    }
+
+    private fun recoverFailedInputLocked(reason: DecoderDropReason, error: Exception?) {
+        recordDiscardedUnitLocked(accessUnitQueue.removeFirst(), reason)
+        while (!accessUnitQueue.isEmpty()) {
+            recordDiscardedUnitLocked(accessUnitQueue.removeFirst(), DecoderDropReason.CODEC_ERROR)
+        }
+        needsKeyFrame = true
+        releaseCodecLocked("MediaCodec input recovery")
+        recordDecoderErrorLocked(when (error) {
+            is MediaCodec.CodecException -> describeCodecException(error)
+            null -> "Access unit did not fit in a MediaCodec input buffer."
+            else -> error.message ?: "MediaCodec input failed."
+        })
+    }
+
+    private fun recordDiscardedUnitLocked(unit: QueuedAccessUnit, reason: DecoderDropReason) {
+        droppedFrames += 1
+        if (pacingTrace.enabled) {
+            pacingTrace.record("receiverDrop", elapsedRealtimeUs(), unit.ptsUs,
+                sequenceNumber = unit.sequenceNumber, dropReason = reason)
+        }
     }
 
     private fun dropStaleQueuedAccessUnitsLocked(nowUs: Long) {

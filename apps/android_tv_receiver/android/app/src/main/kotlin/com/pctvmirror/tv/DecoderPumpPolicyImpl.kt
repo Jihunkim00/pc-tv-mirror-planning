@@ -1,6 +1,35 @@
 package com.pctvmirror.tv
 
+import java.nio.ByteBuffer
 import kotlin.collections.ArrayDeque
+
+internal enum class DecoderDropReason {
+    INVALID_INPUT,
+    CODEC_ERROR,
+}
+
+/** Return an acquired index through submission or retire its codec if submission cannot complete. */
+internal inline fun submitOwnedCodecInput(
+    payload: ByteArray,
+    getInput: () -> ByteBuffer?,
+    submit: () -> Unit,
+    retire: (DecoderDropReason, Exception?) -> Unit,
+): Boolean {
+    try {
+        val buffer = getInput()
+        if (buffer != null && payload.isNotEmpty() && payload.size <= buffer.capacity()) {
+            buffer.clear()
+            buffer.put(payload)
+            submit()
+            return true
+        }
+    } catch (error: Exception) {
+        retire(DecoderDropReason.CODEC_ERROR, error)
+        return false
+    }
+    retire(DecoderDropReason.INVALID_INPUT, null)
+    return false
+}
 
 internal class DecoderAccessUnitQueue<T>(
     private val capacity: Int,
